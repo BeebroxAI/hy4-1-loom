@@ -1,0 +1,34 @@
+# make -C native -j3; no Maya or hipcc required.
+OUT := ../build/native
+LOOM_COMPILE ?= $(HOME)/loom/.venv/bin/loom-compile
+ROCM ?= $(if $(wildcard $(HOME)/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_devel/include/hip/hip_runtime_api.h),$(HOME)/rocm-venv/lib/python3.12/site-packages/_rocm_sdk_devel,/opt/rocm)
+UNITS := dense experts engram indexer mla mix select batch dfly b6_moe b6_prefix vision_mm vision_attn vision_ops sample
+.PHONY: all
+.DELETE_ON_ERROR:
+.SECONDARY:
+all: $(OUT)/hy4 $(UNITS:%=$(OUT)/%.hsaco)
+
+$(OUT):
+	mkdir -p $@
+
+$(OUT)/hy4: hy4.cpp device.hpp engram.hpp dfly_weights.hpp b6_weights.hpp sampling.hpp vision.hpp | $(OUT)
+	$(CXX) -O3 -std=c++20 -pthread -Wall -Wextra -D__HIP_PLATFORM_AMD__=1 -isystem $(ROCM)/include $< -L$(ROCM)/lib -Wl,-rpath,$(ROCM)/lib -lamdhip64 -o $@
+
+$(OUT)/batch.loom $(OUT)/mix.loom $(OUT)/engram.loom $(OUT)/indexer.loom: dense.py
+$(OUT)/experts.loom: matrix.py dense.py
+$(OUT)/batch.loom: matrix.py qmatrix.py
+$(OUT)/mla.loom: swa_matrix.py
+$(OUT)/mla.loom $(OUT)/dfly.loom $(OUT)/b6_moe.loom $(OUT)/b6_prefix.loom: mix.py dense.py
+$(OUT)/b6_prefix.loom: dfly.py
+$(OUT)/b6_moe.loom: experts.py
+$(OUT)/vision_ops.loom $(OUT)/vision_attn.loom $(OUT)/vision_mm.loom: dfly.py mix.py dense.py
+$(OUT)/sample.loom: dfly.py mix.py dense.py
+
+$(OUT)/%.loom: %.py | $(OUT)
+	python3 $< > $@
+
+$(OUT)/select.hsaco: select.loom | $(OUT)
+	$(LOOM_COMPILE) --target=amdgpu:gfx1151 --format=amdgpu-hsaco $< --output=$@
+
+$(OUT)/%.hsaco: $(OUT)/%.loom
+	$(LOOM_COMPILE) --target=amdgpu:gfx1151 --format=amdgpu-hsaco $< --output=$@

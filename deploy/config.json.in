@@ -1,0 +1,18 @@
+{
+  "exe": "@ROOT@/build/native/hy4",
+  "args": ["--frontend", "--pack", "@PACK@", "--max-context", "131072", "--dfly2-b6", "@ROOT@/build/dfly2-b6",
+           "--draft", "5", "--draft-floor", "0.45", "--prefix-floor", "0.35"],
+  "cwd": "@ROOT@/build/project-maya",
+  "tokenizer": "@PACK@/tokenizer",
+  "model_name": "HY4-1-loom",
+  "gpu": [0],
+  "backend": "hip",
+  "lib_dirs": ["/opt/rocm/lib"],
+  "sampling": {"temperature": 0.9, "top_p": 1.0},
+  "reasoning_effort": "high",
+  "host": "127.0.0.1",
+  "port": 8733,
+  "log": "@ROOT@/build/hy4-1-loom.log",
+  "installer": {"family": "hy4", "hy4_quant": "maya-l", "quant": "Hy4-Flash-Maya-L", "layout": "standard",
+                "drafting": "on", "draft_block": true, "drafter": "dfly2", "draft_choice": "dfly2"}
+}

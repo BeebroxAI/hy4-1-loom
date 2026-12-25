@@ -1,0 +1,58 @@
+// Pick the lowest vocabulary ID on an exact tie. Only one i32 returns to the host.
+kernel.def export("head_tiles") @head_tiles() {
+  %groups = index.constant 236 : index
+  %threads = index.constant 512 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%x: buffer, %values: buffer, %indices: buffer) {
+  %off = index.constant 0 : offset
+  %l = buffer.view %x[%off] : buffer -> view<236x512xf32>
+  %v = buffer.view %values[%off] : buffer -> view<236xf32>
+  %i = buffer.view %indices[%off] : buffer -> view<236xi32>
+  %g = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %score = view.load %l[%g, %t] : view<236x512xf32> -> f32
+  %max = kernel.workgroup.reduce<maxnumf> %score : f32
+  %win = scalar.cmpf oeq, %score, %max : f32
+  %stride = index.constant 512 : index
+  %base = index.mul %g, %stride : index
+  %at = index.add %base, %t : index
+  %id = index.cast %at : index to i32
+  %invalid = scalar.constant 120832 : i32
+  %choice = scf.select %win, %id, %invalid : i32
+  %best = kernel.workgroup.reduce<minsi> %choice : i32
+  %zero = index.constant 0 : index
+  %write = index.cmp eq, %t, %zero : index
+  scf.if %write {
+    view.store %max, %v[%g] : f32, view<236xf32>
+    view.store %best, %i[%g] : i32, view<236xi32>
+  }
+  kernel.return
+}
+
+kernel.def export("head_pick") @head_pick() {
+  %threads = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%values: buffer, %indices: buffer, %result: buffer) {
+  %off = index.constant 0 : offset
+  %v = buffer.view %values[%off] : buffer -> view<236xf32>
+  %i = buffer.view %indices[%off] : buffer -> view<236xi32>
+  %r = buffer.view %result[%off] : buffer -> view<1xi32>
+  %t = kernel.workitem.id<x> : index
+  %n = index.constant 236 : index
+  %slot = index.rem %t, %n : index
+  %score = view.load %v[%slot] : view<236xf32> -> f32
+  %id = view.load %i[%slot] : view<236xi32> -> i32
+  %max = kernel.workgroup.reduce<maxnumf> %score : f32
+  %win = scalar.cmpf oeq, %score, %max : f32
+  %invalid = scalar.constant 120832 : i32
+  %choice = scf.select %win, %id, %invalid : i32
+  %best = kernel.workgroup.reduce<minsi> %choice : i32
+  %zero = index.constant 0 : index
+  %write = index.cmp eq, %t, %zero : index
+  scf.if %write {
+    view.store %best, %r[0] : i32, view<1xi32>
+  }
+  kernel.return
+}

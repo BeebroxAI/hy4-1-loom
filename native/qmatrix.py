@@ -1,0 +1,204 @@
+"""Exact Q8 WMMA with K-major 32-channel tiles and transposed activations."""
+import dense
+from matrix import matmul
+
+
+def start(name, x, y, args, *, cluster=False):
+    print(f"""kernel.def export("{name}") @{name}() {{
+  %nx = index.constant {x} : index
+  %ny = index.constant {y} : index
+  %nt = index.constant 256 : index
+  %unit = index.constant 1 : index
+  kernel.launch.config workgroups(%nx, %ny, %unit) workgroup_size(%nt, %unit, %unit) : index
+}} launch({', '.join('%'+v+': buffer' for v in args.split())}) {{
+  %off = index.constant 0 : offset
+  %tid = kernel.workitem.id<x> : index
+  %{'gx' if cluster else 'bx'} = kernel.workgroup.id<x> : index
+  %{'gy' if cluster else 'by'} = kernel.workgroup.id<y> : index""")
+    if cluster:
+        # Visit four 32-token tiles before advancing the weight tile. Large
+        # projections otherwise stream the entire plane once per 32 tokens.
+        print(f"""  %four = index.constant 4 : index
+  %cols = index.constant {x} : index
+  %low = index.rem %gy, %four : index
+  %high = index.sub %gy, %low : index
+  %order = index.madd %low, %cols, %gx : index
+  %col = index.div %order, %four : index
+  %mod = index.rem %order, %four : index
+  %row = index.add %high, %mod : index
+  %bx = index.assume %col [range(%col, 0, {x-1})] : index
+  %by = index.assume %row [range(%row, 0, 31)] : index""")
+    for i in (0,1,2,8,16,24,32):
+        print(f'  %c{i} = index.constant {i} : index')
+
+
+def pack(k):
+    b = k//32
+    start(f'wmma_pack_{k}', b//8, 32, 'q d x dx')
+    # One wave takes eight consecutive K groups from each of four rows.
+    # Interleave the scales by row parity, matching the eight MMA results.
+    print(f"""  %qv = buffer.view %q[%off] : buffer -> view<1024x1024x32xi8>
+  %dv = buffer.view %d[%off] : buffer -> view<1024x1024xf32>
+  %xv = buffer.view %x[%off] : buffer -> view<32x{b}x32x32xi8>
+  %sv = buffer.view %dx[%off] : buffer -> view<32x{b}x2x2x8xf32>
+  %local = index.div %tid, %c8 : index
+  %row = index.madd %by, %c32, %local : index
+  %lane = index.rem %tid, %c8 : index
+  %k = index.madd %bx, %c8, %lane : index
+  %strip = index.div %local, %c16 : index
+  %parity = index.rem %local, %c2 : index
+  %pair = index.div %local, %c2 : index
+  %reg = index.rem %pair, %c8 : index
+  %codes = vector.load %qv[%row, %k, 0] : view<1024x1024x32xi8> -> vector<32xi8>
+  %scale = view.load %dv[%row, %k] : view<1024x1024xf32> -> f32
+  vector.store %codes, %xv[%by, %k, %local, 0] : vector<32xi8>, view<32x{b}x32x32xi8>
+  view.store %scale, %sv[%by, %k, %strip, %parity, %reg] : f32, view<32x{b}x2x2x8xf32>
+  kernel.return
+}}""")
+
+
+def weights(k, n, palette=False, heads=1):
+    # Repack only the current projection, from the exact decode layout. A
+    # single extra K group breaks power-of-two conflicts between channel tiles.
+    b = k//32
+    pitch = b + 1
+    shape = f'heads_{k}_{n}_{heads}' if heads>1 else f'{"pal_" if palette else ""}qmv_{k}_{n}'
+    n *= heads
+    # Six-group heads assign two K groups per row and four row tiles to
+    # one workgroup. Other layouts use eight groups per row as before.
+    span = 2 if b==6 else 8
+    start(f'wmma_weights_{shape}', b//span, n//(256//span), 'w out')
+    print(f"""  %span = index.constant {span} : index
+  %height = index.constant {256//span} : index
+  %y = index.div %tid, %span : index
+  %r = index.madd %by, %height, %y : index
+  %local = index.rem %r, %c32 : index
+  %tile = index.div %r, %c32 : index
+  %row = index.assume %r [range(%r, 0, {n-1})] : index
+  %subk = index.rem %tid, %span : index
+  %kg = index.madd %bx, %span, %subk : index
+  %lane = index.rem %kg, %c32 : index
+  %lanes = index.constant 32 : index
+  %scaleplane = index.constant {n*pitch*32} : offset
+  %outv = buffer.view %out[%off] : buffer -> view<{n//32}x{pitch}x32x32xi8>
+  %outd = buffer.view %out[%scaleplane] : buffer -> view<{n//32}x{pitch}x32xf16>""")
+    load = dense.palette_weights(n) if palette else dense.weights(n,b)
+    load('a','%kg')
+    print(f"""  vector.store %aw, %outv[%tile, %kg, %local, 0] : vector<32xi8>, view<{n//32}x{pitch}x32x32xi8>
+  view.store %ah, %outd[%tile, %kg, %local] : f16, view<{n//32}x{pitch}x32xf16>
+  kernel.return
+}}""")
+
+
+def project(k, n, heads=1, *, tail=False):
+    b = k//32
+    shape = f'heads_{k}_{n}_{heads}' if heads>1 else f'qmv_{k}_{n}'
+    cols = n//32
+    n *= heads
+    # The clustered permutation is only bijective on complete groups of
+    # four 32-row tiles. Use direct indexing on shorter final groups.
+    start(f'wmma_{"tail_" if tail else ""}{shape}', n//32, 32, 'w x dx y', cluster=not tail and k*n > 32*1024*1024)
+    pitch = b if dense.attention_panel(n,b) else b+1
+    print(f"""  %sc = index.constant {n*pitch*32} : offset
+  %wv = buffer.view %w[%off] : buffer -> view<{n//32}x{pitch}x32x32xi8>
+  %wd = buffer.view %w[%sc] : buffer -> view<{n//32}x{pitch}x32xf16>
+  %xv = buffer.view %x[%off] : buffer -> view<32x{b*heads}x32x32xi8>
+  %sv = buffer.view %dx[%off] : buffer -> view<32x{b*heads}x2x2x8xf32>
+  %colsperhead = index.constant {cols} : index
+  %head = index.div %bx, %colsperhead : index
+  %groups = index.constant {b} : index
+  %headbase = index.mul %head, %groups : index
+  %yv = buffer.view %y[%off] : buffer -> view<1024x32768xf32>
+  %wave = index.div %tid, %c32 : index
+  %thread = index.rem %tid, %c32 : index
+  %parity = index.div %thread, %c16 : index
+  %lane0 = index.rem %tid, %c16 : index
+  %lane1 = index.add %lane0, %c16 : index
+  %schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+  %zeros = vector.splati 0 : vector<8xi32>
+  %init = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xi32>
+  %z = scalar.constant 0.0 : f32
+  %stop = index.constant {b} : index
+  %short = index.constant {b//32*32} : index
+  %bytes = index.constant 32768 : offset
+  %buf = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %lds = buffer.view %buf[%off] : buffer -> view<4x8x8x32xf32>""")
+    slots = [(m,c,i) for m in range(2) for c in range(2) for i in range(8)]
+    typ = ', '.join('f32' for _ in slots)
+    # Fold reference lanes 0+16, 8+24, then the two sums. Keep 8 waves
+    # instead of an entire 32-wave group for each 32x32 result.
+    offsets = (0,) if b==6 else (0,8) if b==16 else (0,16,8,24)
+    if b==6:
+        # Two lanes correspond to the zeros of the reference XOR tree.
+        print("""  %last = index.constant 5 : index
+  %real = index.cmp ult, %wave, %stop : index
+  %kwave = index.min %wave, %last : index""")
+    for t,off in enumerate(offsets):
+        names = ', '.join(f'%s{t}_{j}' for j in range(32))
+        states = ', '.join(f'%a{t}_{j} = %z : f32' for j in range(32))
+        print(f"""  %base{t} = index.add {'%kwave' if b==6 else '%wave'}, %c{off} : index
+  {names} = scf.for %i{t} = [%c0 to {'%stop' if off<16 else '%short'} step %c32]({states}) -> ({typ}) {{
+    %raw{t} = index.add %base{t}, %i{t} : index
+    %k{t} = index.assume %raw{t} [range(%raw{t}, 0, {b-1})] : index
+    %ix{t} = index.add %headbase, %k{t} : index
+    %xk{t} = index.assume %ix{t} [range(%ix{t}, 0, {b*heads-1})] : index""")
+        for p in (0,1):
+            tag = f'{t}{p}'
+            print(f"""    %w{tag} = vector.load %wv[%bx, %k{t}, %lane{p}, 0] : view<{n//32}x{pitch}x32x32xi8> -> vector<32xi8>
+    %h{tag} = view.load %wd[%bx, %k{t}, %lane{p}] : view<{n//32}x{pitch}x32xf16> -> f16
+    %x{tag} = vector.load %xv[%by, %xk{t}, %lane{p}, 0] : view<32x{b*heads}x32x32xi8> -> vector<32xi8>
+    %dx{tag} = vector.load %sv[%by, %xk{t}, {p}, %parity, 0] : view<32x{b*heads}x2x2x8xf32> -> vector<8xf32>
+    %scale{tag} = scalar.extf %h{tag} : f16 to f32""")
+        dots = {(m,c):matmul(f'{t}{m}{c}',f'%w{t}{c}',f'%x{t}{m}') for m in (0,1) for c in (0,1)}
+        for j,(m,c,i) in enumerate(slots):
+            tag = f'{t}_{j}'
+            print(f"""    %int{tag} = vector.extract {dots[m,c]}[{i}] : vector<8xi32> -> i32
+    %float{tag} = scalar.sitofp %int{tag} : i32 to f32
+    %prod{tag} = scalar.mulf %scale{t}{c}, %float{tag} : f32
+    %mul{tag} = vector.extract %dx{t}{m}[{i}] : vector<8xf32> -> f32
+    %next{tag} = scalar.fmaf %mul{tag}, %prod{tag}, %a{tag} : f32""")
+        print(f'    scf.yield {names.replace("%s","%next")} : {typ}\n  }}')
+        if t%2:
+            for j in range(32):
+                print(f'  %half{t}_{j} = scalar.addf %s{t-1}_{j}, %s{t}_{j} : f32')
+    for j,(m,c,i) in enumerate(slots):
+        value = f'%half1_{j}'
+        if b==6:
+            print(f'  %sum{j} = scf.select %real, %s0_{j}, %z : f32')
+            value = f'%sum{j}'
+        elif b>16:
+            print(f'  %sum{j} = scalar.addf %half1_{j}, %half3_{j} : f32')
+            value = f'%sum{j}'
+        print(f'  view.store {value}, %lds[{2*m+c}, %wave, {i}, %thread] : f32, view<4x8x8x32xf32>')
+    print("""  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %local = index.div %tid, %c16 : index
+  %m0 = index.madd %by, %c32, %local : index
+  %m1 = index.add %m0, %c16 : index
+  %n0 = index.madd %bx, %c32, %lane0 : index
+  %n1 = index.add %n0, %c16 : index""")
+    for j in range(4):
+        for i in range(8):
+            print(f'  %p{j}8_{i} = view.load %lds[{j}, {i}, %wave, %thread] : view<4x8x8x32xf32> -> f32')
+        for d in (4,2,1):
+            for i in range(d):
+                print(f'  %p{j}{d}_{i} = scalar.addf %p{j}{2*d}_{i}, %p{j}{2*d}_{i+d} : f32')
+        print(f'  view.store %p{j}1_0, %yv[%m{j//2}, %n{j%2}] : f32, view<1024x32768xf32>')
+    print('  kernel.return\n}')
+
+
+def generate():
+    shapes = [(k,n) for k,n in dense.Q8 if n != 120832]
+    multi = [(1536,3072,2)] + [(k,n,h) for k,n in dense.HEADS for h in (32,64)]
+    for k in sorted({k for k,_ in shapes} | {k*h for k,_,h in multi}):
+        pack(k)
+    for k,n in shapes:
+        if not dense.attention_panel(n,k//32):
+            weights(k,n)
+        if (k,n)==(3072,4608):
+            weights(k,n,True)
+        project(k,n)
+        if k*n > 32*1024*1024:
+            project(k,n,tail=True)
+    for k,n,h in multi:
+        weights(k,n,heads=h)
+        project(k,n,h)

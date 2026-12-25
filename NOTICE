@@ -1,0 +1,28 @@
+Credits and third-party notices
+===============================
+
+The engine code in this repository is Copyright (c) 2026 Beebrox AI, MIT License (see LICENSE).
+No model weights are included. setup.sh downloads them from their publishers, and their own licenses apply.
+
+1. Tencent Hy team: the Hy4-flash model
+   https://huggingface.co/tencent/Hy4-flash
+   Tencent Hy License 1.0 (licenses/Tencent-Hy-License-1.0.txt). It applies to the model and to every quantized
+   version of it. Section 10 asks some large commercial model services for a separate license.
+
+2. Peasant Smith and Project Maya: the Maya-L weights and the HTTP server
+   Weights: https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF (Tencent Hy License 1.0)
+   Server and pack tools: https://github.com/mw00/project-maya, v1.1.81, downloaded unmodified by setup.sh
+   MIT License (licenses/Project-Maya-MIT.txt), which also names Niko1221 and the Strata contributors.
+   Several kernels here follow the order of arithmetic in Maya's kernels.
+
+3. AngelSlim (Tencent): the DFly2-B6 drafter
+   https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6
+   Apache License 2.0 (licenses/AngelSlim-DFly2-B6-Apache-2.0.txt)
+
+4. ggml / llama.cpp: the GGUF format and the Q8_0, Q5_K and IQ4_XS quantization types
+   https://github.com/ggml-org/llama.cpp, MIT License (licenses/ggml-MIT.txt)
+
+5. AMD ROCm and Loom (hrx-loom): GPU runtime and kernel compiler, installed separately
+   https://github.com/ROCm/hrx-system
+
+This is an independent project. It is not affiliated with or endorsed by Tencent, Project Maya, AngelSlim or AMD.
