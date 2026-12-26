@@ -778,3 +778,6 @@ for heads, capacity, chunks in ((32, 1048576, 64), (64, SWA_RING, 16)):
     gate(heads)
     project_q(heads)
     project_v(heads)
+import sys as _sys
+from fused_mla import emit_fs2_g4_d4_32 as _emit_fs2_g4_d4_32
+_emit_fs2_g4_d4_32(_sys.modules[__name__])

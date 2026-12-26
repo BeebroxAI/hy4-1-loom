@@ -112,6 +112,7 @@ class Decoder {
     // the exact causal kernel unless explicitly requested for prefill.
     const bool matrixSwa = std::getenv("HY4_NATIVE_SWA_WMMA") &&
         std::string_view(std::getenv("HY4_NATIVE_SWA_WMMA")) == "1";
+    const bool sparseFused = std::getenv("HY4_NATIVE_SPARSE_FUSED") && std::string(std::getenv("HY4_NATIVE_SPARSE_FUSED")) != "0";
     size_t written = 0;
     std::vector<uint8_t> imageKey;
     size_t imageStart = SIZE_MAX;
@@ -506,6 +507,10 @@ class Decoder {
                         cmd.extent = Size::Fixed;
                         cmd.args[6] = q;
                         cmd.args[7] = d;
+                    } else if (wide && name == "attend_32" && sparseFused) {
+                        dest.ops.push_back({gpu.resolve("batched_fs2_g4_d4_32"), 1, 1, 256, Size::Fixed,
+                                            {op.args[0], op.args[1], op.args[2], op.args[4], op.args[5], q, d},
+                                            "batched_fs2_g4_d4_32", 0, width});
                     } else {
                         // Partial results take up to 4.2 MB a row. Keep a pass
                         // inside the 32 MB cache until combine has read them.

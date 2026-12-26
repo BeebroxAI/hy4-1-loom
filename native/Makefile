@@ -17,7 +17,7 @@ $(OUT)/hy4: hy4.cpp device.hpp engram.hpp dfly_weights.hpp b6_weights.hpp sampli
 $(OUT)/batch.loom $(OUT)/mix.loom $(OUT)/engram.loom $(OUT)/indexer.loom: dense.py
 $(OUT)/experts.loom: matrix.py dense.py
 $(OUT)/batch.loom: matrix.py qmatrix.py
-$(OUT)/mla.loom: swa_matrix.py
+$(OUT)/mla.loom: swa_matrix.py fused_mla.py
 $(OUT)/mla.loom $(OUT)/dfly.loom $(OUT)/b6_moe.loom $(OUT)/b6_prefix.loom: mix.py dense.py
 $(OUT)/b6_prefix.loom: dfly.py
 $(OUT)/b6_moe.loom: experts.py

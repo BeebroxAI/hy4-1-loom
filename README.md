@@ -27,8 +27,37 @@ Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-25.
 | 32K | 426 tok/s |
 
 - Drafting speed depends on the text: code was fastest, the two Slovenian prompts slowest.
-- In our tests greedy text was the same with drafting on and off.
-- Reading a 32K prompt takes about 77 seconds. Later turns reuse the part already read.
+- In our tests on the baseline prefill kernels, greedy text was the same with drafting on and off.
+
+| Prompt length | Baseline prefill | With prefill optimizations (default) | Speed-up |
+|---|---:|---:|---:|
+| 1K tokens | 502 tok/s | **542 tok/s** | +8% |
+| 2K tokens | 430 tok/s | **476 tok/s** | +11% |
+| 8K tokens (average of two documents) | 440 tok/s | **514 tok/s** | +17% |
+| 32K tokens | 426 tok/s | **500 tok/s** | +17% |
+
+- Reading a 32K prompt now takes about **66 seconds** instead of 77. Later turns reuse the part already read.
+- Measured on 2026-12-26 on the same Ryzen AI Max+ 395: two baseline (`flags=0`) and two optimized (`flags=1`) runs interleaved on the same binary and prompts. Numbers are the mean prefill rate from the engine's prefill clock (excluding HTTP and tokenization); raw data is in [docs/prefill-benchmark-2026-12-26.json](docs/prefill-benchmark-2026-12-26.json).
+- On live production HTTP cold prefills (including the server), 10,243 tokens read in 18.9 s (541 tok/s) and 41,204 tokens in 83.2 s (496 tok/s, down from 97.4 s = 423 tok/s).
+- Decode is unchanged by the prefill optimizations: they only run on prompt tiles of 32 or more tokens.
+
+## Prefill optimizations and output exactness
+
+`serve.sh` turns on two prefill attention optimizations by default:
+
+- `HY4_NATIVE_SWA_WMMA=1`: WMMA matrix attention for the 64-wide sliding-window layers (about 1.7× faster kernel time there).
+- `HY4_NATIVE_SPARSE_FUSED=1`: one fused sparse MLA kernel per layer per tile (`batched_fs2_g4_d4_32`) instead of separate partial and combine passes, keeping partials out of main memory.
+
+Both change floating-point summation order slightly. They are **100% repeatable** for a given binary and settings, but greedy (`temperature=0`) text is **not bit-identical to baseline on every prompt**:
+
+| Prefill setting | Text identical to baseline | Reasoning identical to baseline |
+|---|---|---|
+| Fused sparse MLA only (`HY4_NATIVE_SPARSE_FUSED=1`) | 7 of 11 prompts | 7 of 11 prompts |
+| Both enabled (default in `serve.sh`) | 5 of 11 prompts | 7 of 11 prompts |
+
+Tested on 11 prompts from 40 to 41,204 tokens. Where text differed, it was a synonym on a near-tie (such as `statements` vs `sentences`): code and maths answers matched token for token (128/128 tokens each) and nothing looped.
+
+To restore exact baseline rounding and baseline prefill speeds, set both variables to `0` before starting (for example `HY4_NATIVE_SWA_WMMA=0 HY4_NATIVE_SPARSE_FUSED=0 ./serve.sh`, or `Environment=` in a systemd drop-in). Both flags only touch prompt tiles (`width >= 32`); the decode and drafting kernels are unchanged.
 
 ## Quality
 

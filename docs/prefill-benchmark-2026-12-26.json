@@ -1,0 +1,189 @@
+{
+  "date": "2026-12-26",
+  "hardware": "strix2, AMD Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB",
+  "binary_md5": "c9c9680a3e2e5af989bc470f9cdbfa38",
+  "mla_hsaco_md5": "ad97b3968fc0c23c2d3f6236c29b5a63",
+  "method": "profile_run.Engine with service flags; two baseline (HY4_NATIVE_SWA_WMMA=0, HY4_NATIVE_SPARSE_FUSED=0) and two optimized (=1) runs interleaved (base1, opt1, opt2, base2) inside one GPU lock; engine prompt_progress clock excluding HTTP/tokenization; drafted decode (spec=1) of 64 tokens after each prompt.",
+  "runs": [
+    {
+      "arm": "base1",
+      "ts": 1798249687.5206985,
+      "prefill": {
+        "p1024": {
+          "tok_per_s": 502.3,
+          "ms": 2004.9,
+          "prompt": 1024,
+          "reused": 17,
+          "decode_tps": 30.73
+        },
+        "p2048": {
+          "tok_per_s": 429.9,
+          "ms": 4721.89,
+          "prompt": 2048,
+          "reused": 18,
+          "decode_tps": 28.0
+        },
+        "p8192a": {
+          "tok_per_s": 437.9,
+          "ms": 18667.3,
+          "prompt": 8192,
+          "reused": 18,
+          "decode_tps": 30.71
+        },
+        "p8192b": {
+          "tok_per_s": 444.5,
+          "ms": 18429.7,
+          "prompt": 8192,
+          "reused": 0,
+          "decode_tps": 24.63
+        },
+        "p32768": {
+          "tok_per_s": 426.4,
+          "ms": 76843.9,
+          "prompt": 32768,
+          "reused": 0,
+          "decode_tps": 23.85
+        }
+      },
+      "decode": {
+        "spec0": 21.11,
+        "spec1": 40.35
+      }
+    },
+    {
+      "arm": "opt1",
+      "ts": 1798249882.1700277,
+      "prefill": {
+        "p1024": {
+          "tok_per_s": 553.1,
+          "ms": 1820.77,
+          "prompt": 1024,
+          "reused": 17,
+          "decode_tps": 32.97
+        },
+        "p2048": {
+          "tok_per_s": 476.4,
+          "ms": 4260.89,
+          "prompt": 2048,
+          "reused": 18,
+          "decode_tps": 27.9
+        },
+        "p8192a": {
+          "tok_per_s": 508.1,
+          "ms": 16087.2,
+          "prompt": 8192,
+          "reused": 18,
+          "decode_tps": 26.68
+        },
+        "p8192b": {
+          "tok_per_s": 521.4,
+          "ms": 15712.1,
+          "prompt": 8192,
+          "reused": 0,
+          "decode_tps": 26.39
+        },
+        "p32768": {
+          "tok_per_s": 499.8,
+          "ms": 65562.7,
+          "prompt": 32768,
+          "reused": 0,
+          "decode_tps": 22.88
+        }
+      },
+      "decode": {
+        "spec0": 21.54,
+        "spec1": 40.32
+      }
+    },
+    {
+      "arm": "opt2",
+      "ts": 1798250058.3589075,
+      "prefill": {
+        "p1024": {
+          "tok_per_s": 531.4,
+          "ms": 1894.93,
+          "prompt": 1024,
+          "reused": 17,
+          "decode_tps": 33.0
+        },
+        "p2048": {
+          "tok_per_s": 476.4,
+          "ms": 4261.3,
+          "prompt": 2048,
+          "reused": 18,
+          "decode_tps": 28.23
+        },
+        "p8192a": {
+          "tok_per_s": 504.6,
+          "ms": 16198.5,
+          "prompt": 8192,
+          "reused": 18,
+          "decode_tps": 27.3
+        },
+        "p8192b": {
+          "tok_per_s": 520.9,
+          "ms": 15725.2,
+          "prompt": 8192,
+          "reused": 0,
+          "decode_tps": 26.36
+        },
+        "p32768": {
+          "tok_per_s": 499.8,
+          "ms": 65566.0,
+          "prompt": 32768,
+          "reused": 0,
+          "decode_tps": 22.87
+        }
+      },
+      "decode": {
+        "spec0": 21.53,
+        "spec1": 40.32
+      }
+    },
+    {
+      "arm": "base2",
+      "ts": 1798250234.4305768,
+      "prefill": {
+        "p1024": {
+          "tok_per_s": 501.9,
+          "ms": 2006.19,
+          "prompt": 1024,
+          "reused": 17,
+          "decode_tps": 30.68
+        },
+        "p2048": {
+          "tok_per_s": 429.3,
+          "ms": 4728.4,
+          "prompt": 2048,
+          "reused": 18,
+          "decode_tps": 28.38
+        },
+        "p8192a": {
+          "tok_per_s": 436.0,
+          "ms": 18748.6,
+          "prompt": 8192,
+          "reused": 18,
+          "decode_tps": 31.37
+        },
+        "p8192b": {
+          "tok_per_s": 441.5,
+          "ms": 18554.3,
+          "prompt": 8192,
+          "reused": 0,
+          "decode_tps": 25.08
+        },
+        "p32768": {
+          "tok_per_s": 425.8,
+          "ms": 76960.1,
+          "prompt": 32768,
+          "reused": 0,
+          "decode_tps": 24.19
+        }
+      },
+      "decode": {
+        "spec0": 21.54,
+        "spec1": 40.34
+      }
+    }
+  ]
+}
