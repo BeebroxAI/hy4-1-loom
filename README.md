@@ -105,6 +105,19 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 - Tested on `gfx1151` only. One request runs at a time; others wait.
 - The setup here is text only, with a 524,288-token context. It uses about 97 GiB of GPU memory.
 
+## Two sessions (experimental)
+
+This branch can hold two conversations of up to 262,144 tokens each and decode them together. It is not the default: add
+`"--dual"` to `args` in `build/config.json` and set `"--max-context"` to `"262144"`. Text only.
+
+Measured over HTTP on 2026-12-27 with about 261,000 tokens in each session:
+
+- Combined decode 36.4 tok/s, against 29.0 tok/s for the same two answers one after the other. Each user is slower than alone.
+- 14 of 14 hidden-fact questions answered correctly, nothing leaked between sessions, and the text matched running alone.
+- While one session reads a prompt and the other writes, both run at about half speed.
+- The way a prompt is split into steps depends on the other session, and this rounds differently. Near-ties can therefore
+  resolve differently, even at temperature 0.
+
 ## Credits
 
 - **[Tencent Hy team](https://huggingface.co/tencent/Hy4-flash)**: the Hy4-flash model.

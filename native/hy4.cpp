@@ -1253,15 +1253,32 @@ public:
         Sampler sampler;
         std::vector<int> prompt;
         unsigned id = 0, count = 0, sent = 0, cached = 0, joint = 0, solo = 0;
-        int token = -1;
-        bool draftEnabled = true, started = false, done = false;
+        uint64_t tag = 0; // the server's request id; the slot in the native protocol
+        int token = -1, window = maxDraft+1;
+        bool draftEnabled = true, started = false, done = false, frontend = false;
+        Confidence floor{};
+        size_t reportAt = 0;
         Stats stats;
-        Clock::time_point start = Clock::now(), first;
+        Clock::time_point start = Clock::now(), heard = start, first;
+        // Rows the next verification may cover. A window never crosses the
+        // thinking budget: the token after it is forced, not picked.
+        unsigned room() const {
+            unsigned n = std::min(count-sent, draftEnabled ? unsigned(window) : 1u);
+            if (sampler.thinkBudget) n = std::min(n, unsigned(std::max(1, sampler.thinkBudget-int(sent))));
+            return n;
+        }
         void finish(const char* reason) {
             using Ms = std::chrono::duration<double,std::milli>;
             const auto now = Clock::now();
             if (token < 0) first = now;
-            std::cout << "DONE " << id << ' ' << reason << ' ' << sent << ' ' << cached << ' '
+            if (frontend) {
+                // The server ends a turn on the stop token itself.
+                if (std::string_view(reason) == "stop") std::cout << "T " << tag << ' ' << eos << '\n';
+                std::cout << "DONE " << tag << ' ' << sent << ' ' << prompt.size() << ' ' << Ms(first-start).count()
+                          << ' ' << Ms(now-first).count() << ' ' << reason << ' ' << stats.accepted << ' '
+                          << stats.offered << ' ' << cached << " 0 0" << std::endl;
+                std::cerr << "dual rid=" << tag << " slot=" << id << " joint=" << joint << " solo=" << solo << '\n';
+            } else std::cout << "DONE " << tag << ' ' << reason << ' ' << sent << ' ' << cached << ' '
                       << Ms(first-start).count() << ' ' << Ms(now-first).count() << ' ' << joint << ' '
                       << solo << ' ' << stats.accepted << ' ' << stats.offered << std::endl;
             done = true;
@@ -1269,36 +1286,58 @@ public:
         void send(int t) {
             require(t>=0 && t<vocab,"invalid dual pick");
             if (token<0) first = Clock::now();
+            if (sampler.thinkBudget && int(sent)==sampler.thinkBudget) t = sampler.thinkEnd;
+            if (t==sampler.thinkEnd) sampler.thinkBudget = 0;
             token = t;
             if (t==eos) return finish("stop");
-            std::cout << "T " << id << ' ' << t << std::endl;
+            std::cout << "T " << tag << ' ' << t << std::endl;
             if (++sent == count) finish("length");
         }
     };
+    size_t held(unsigned id) const { return id==active ? history.size() : sessions[id].parked.size(); }
+    // Prompt tokens a retained session can supply without a rebuild.
+    size_t reusable(unsigned id, std::span<const int> prompt) const {
+        const auto& past = id==active ? history : sessions[id].parked;
+        const size_t high = id==active ? written : sessions[id].written;
+        const size_t hit = std::mismatch(prompt.begin(),prompt.end()-1,past.begin(),past.end()).first-prompt.begin();
+        return high>ringRows && high-ringRows+windowRows>hit ? 0 : hit;
+    }
+    // The server drops a request it hears nothing of for 15 minutes, so one
+    // that waits behind a long prompt reports its unchanged position.
+    void progress(Stream& s) {
+        const size_t at = s.started ? held(s.id) : 0;
+        s.heard = Clock::now();
+        const double ms = std::chrono::duration<double,std::milli>(s.heard-s.start).count();
+        std::cout << "PP " << s.tag << ' ' << at << ' ' << s.prompt.size() << ' ' << ms << ' '
+                  << 1000*(at-s.cached)/ms << ' ' << s.cached << std::endl;
+        s.reportAt = at+128;
+    }
     void fill(Stream& s, unsigned width) {
         activate(s.id);
         if (!s.started) {
-            auto hit = std::mismatch(s.prompt.begin(),s.prompt.end()-1,history.begin(),history.end());
-            s.cached = hit.first-s.prompt.begin();
-            if (written>ringRows && written-ringRows+windowRows>s.cached) s.cached = 0;
+            s.cached = reusable(s.id,s.prompt);
             if (!s.cached) written = 0;
             history.resize(s.cached);
+            s.reportAt = s.cached+128;
             s.started = true;
         }
         auto rest = std::span(s.prompt).subspan(history.size());
         auto [n,pad] = nextTile(rest.size(),width);
         const bool last = n==rest.size();
-        step(rest.first(n),last,false,nullptr,pad);
+        std::span<const int> lookahead;
+        const size_t ahead = std::min(rest.size()-n,size_t(width));
+        if (n>=128 && ahead>=128) lookahead = std::span(s.prompt).first(history.size()+n+ahead);
+        step(rest.first(n),last,false,nullptr,pad,lookahead);
+        if (s.frontend && history.size()>=s.reportAt) progress(s);
         if (last) {
             s.send(firstPick(s.sampler));
             if (!s.done && s.draftEnabled) saveAnchor();
         }
     }
-    void alone(Stream& s, Confidence floor) {
+    void alone(Stream& s) {
         activate(s.id);
         int next[maxDraft+1];
-        unsigned room = std::min(s.count-s.sent,unsigned(depth+1));
-        int n = advance(s.token,{next,room},s.draftEnabled ? "spec=1" : "spec=0",floor,s.stats,s.sampler);
+        int n = advance(s.token,{next,s.room()},s.draftEnabled ? "spec=1" : "spec=0",s.floor,s.stats,s.sampler);
         ++s.solo;
         for (int i=0; i<n && !s.done; ++i) s.send(next[i]);
         if (!s.done && s.draftEnabled) saveAnchor();
@@ -1349,7 +1388,7 @@ public:
     }
     // Share projections and routed FFNs only. Each cache-bearing dispatch
     // uses its own positions, cache bank and a contiguous slice of scratch.
-    void together(Stream& a, Stream& b, Confidence floor) {
+    void together(Stream& a, Stream& b) {
         Stream* stream[] = {&a,&b};
         unsigned pos[2], width[2], mask = 0;
         int window[2][maxDraft+1];
@@ -1358,18 +1397,18 @@ public:
             const unsigned p = pos[active] = history.size();
             if (p>=indexedLimit) mask |= 1u<<active;
             const unsigned end = p<128 ? 128 : p<indexedLimit ? indexedLimit : unsigned(capacity);
-            width[active] = std::min({end-p,s->count-s->sent,s->draftEnabled ? 3u : 1u});
+            width[active] = std::min({end-p,s->room(),3u});
         }
         // Give unused rows to the peer. Never cross a plan boundary, even
         // for proposals that will subsequently be rejected.
         for (auto s : stream) {
             const unsigned id = s->id, p = pos[id];
             const unsigned end = p<128 ? 128 : p<indexedLimit ? indexedLimit : unsigned(capacity);
-            unsigned room = std::min({end-p,s->count-s->sent,6-width[1-id]});
+            unsigned room = std::min({end-p,s->room(),6-width[1-id]});
             window[id][0] = s->token;
             activate(id);
             width[id] = 1;
-            if (s->draftEnabled && room>1) width[id] += propose(s->token,room-1,floor,window[id]+1);
+            if (room>1) width[id] += propose(s->token,room-1,s->floor,window[id]+1);
         }
         const unsigned split = width[0], rows = split+width[1];
         const bool shortBoth = pos[0]+split<=128 && pos[1]+width[1]<=128;
@@ -1474,11 +1513,20 @@ static std::vector<int> parseIds(std::string_view text) {
 
 // Tagged native protocol. Admission and cancellation occur only at completed
 // GPU work boundaries. No two host threads ever submit to the same scratch.
-static void serveDual(Decoder& model, int ctx, Decoder::Confidence floor) {
+// The frontend form is the HTTP server's multi-conversation protocol: requests
+// carry rid=, and the engine places each in the session that holds most of it.
+static void serveDual(Decoder& model, int ctx, Decoder::Confidence floor, bool frontend) {
     Requests requests;
     std::unique_ptr<Decoder::Stream> slots[2];
-    std::cout << "READY " << ctx << " dual" << std::endl;
-    unsigned turn = 0;
+    if (frontend) std::cout << "INFO engine=loom-hy4 mtp=0 dfly2=1 vram_slots=20992 expert_slots=20992"
+                            << " draft=" << maxDraft << " b6=1 lookup=0 sampling=1\n"
+                            << "READY " << ctx << " stop multi=2" << std::endl;
+    else std::cout << "READY " << ctx << " dual" << std::endl;
+    // While one session decodes and the other reads its prompt, both get
+    // equal GPU time. The tile width bounds the decoder's longest pause.
+    const unsigned shared = envSize("HY4_DUAL_FILL") ? envSize("HY4_DUAL_FILL") : 256;
+    double owed = 0;
+    unsigned recent = 1;
     for (;;) {
         for (auto& s : slots) if (s && s->done) s.reset();
         while ((!slots[0] && !slots[1]) || requests.available()) {
@@ -1486,13 +1534,22 @@ static void serveDual(Decoder& model, int ctx, Decoder::Confidence floor) {
             if (!requests.next(line)) return;
             std::istringstream read(line);
             string cmd, field, extra;
-            unsigned id;
-            if (!(read>>cmd>>id) || id>1) { std::cout << "ERR slot" << std::endl; continue; }
-            if (cmd=="CMP" && !slots[0] && !slots[1] && !(read>>extra)) {
+            unsigned id = 0, count = 0;
+            read >> cmd;
+            if (frontend) {
+                if (cmd=="STOP") {
+                    uint64_t rid = 0;
+                    const bool all = !(read>>rid);
+                    for (auto& s : slots) if (s && (all || s->tag==rid)) { s->finish("cancel"); s.reset(); }
+                    continue;
+                }
+                read >> count;
+            } else if (!(read>>id) || id>1) { std::cout << "ERR slot" << std::endl; continue; }
+            if (cmd=="CMP" && !frontend && !slots[0] && !slots[1] && !(read>>extra)) {
                 model.compareBanks();
                 continue;
             }
-            if (cmd=="TRACE" && !slots[0] && !slots[1] && !(read>>extra)) {
+            if (cmd=="TRACE" && !frontend && !slots[0] && !slots[1] && !(read>>extra)) {
                 model.capture(id);
                 std::cout << "TRACE " << id << std::endl;
                 continue;
@@ -1501,42 +1558,78 @@ static void serveDual(Decoder& model, int ctx, Decoder::Confidence floor) {
                 if (slots[id]) { slots[id]->finish("cancel"); slots[id].reset(); }
                 continue;
             }
-            if (cmd!="GEN" || slots[id]) { std::cout << "ERR " << id << " busy or invalid" << std::endl; continue; }
             auto s = std::make_unique<Decoder::Stream>();
-            s->id = id;
-            bool ok = bool(read>>s->count) && s->count && s->count<=unsigned(ctx);
+            s->tag = id;
+            s->floor = floor;
+            s->frontend = frontend;
+            if (!frontend) read >> count;
+            s->count = count;
+            bool ok = read && count && count<=unsigned(ctx);
             while (ok && read>>field) {
                 auto eq = field.find('=');
                 if (eq==string::npos) break;
                 std::string_view key(field.data(),eq), value(field.data()+eq+1,field.size()-eq-1);
-                if (key=="spec") { ok = value=="0" || value=="1"; s->draftEnabled = value=="1"; }
-                else ok = !key.starts_with("think_") && s->sampler.option(key,value);
+                if (key=="rid" && frontend) ok = number(value,s->tag);
+                else if (key=="spec" && frontend) {
+                    ok = number(value,s->window) && s->window>=1 && s->window<=maxDraft+1;
+                    s->draftEnabled = s->window>1;
+                } else if (key=="spec") { ok = value=="0" || value=="1"; s->draftEnabled = value=="1"; }
+                else if (key=="spec_min_p" || key=="spec_cum") {
+                    auto& p = key=="spec_min_p" ? s->floor.token : s->floor.prefix;
+                    ok = number(value,p) && p>=0 && p<=1;
+                } else ok = s->sampler.option(key,value);
             }
+            // Name the request even when an option before its rid is refused.
+            if (frontend && !ok) if (auto at = line.find(" rid="); at!=string::npos)
+                s->tag = std::strtoull(line.c_str()+at+5,nullptr,10);
+            if (cmd!="GEN") { std::cout << "ERR " << s->tag << " only text requests are supported" << std::endl; continue; }
             if (ok && read && !(read>>extra)) s->prompt = parseIds(field);
             if (s->prompt.empty() || s->prompt.size()+s->count>size_t(ctx) || !s->sampler.start(vocab,true)) {
-                std::cout << "ERR " << id << " options or context" << std::endl;
+                std::cout << "ERR " << s->tag << " invalid options, prompt or context exceeded" << std::endl;
                 continue;
             }
+            if (frontend) {
+                if (!slots[0] && !slots[1]) {
+                    // Continue a session only if the request keeps most of it
+                    // or most of the request is in it. A shared header alone
+                    // must not evict the session used last.
+                    const size_t hit[] = {model.reusable(0,s->prompt),model.reusable(1,s->prompt)};
+                    const unsigned best = hit[1]>hit[0];
+                    id = hit[best] && 2*hit[best]>=std::min(model.held(best),s->prompt.size()) ? best : 1-recent;
+                } else id = slots[0] ? 1 : 0;
+            }
+            if (slots[id]) { std::cout << "ERR " << s->tag << " busy" << std::endl; continue; }
+            s->id = recent = id;
             slots[id] = std::move(s);
         }
         auto a = slots[0].get(), b = slots[1].get();
         if (!a || !b) {
             auto& only = *(a ? a : b);
+            owed = 0;
             if (only.token<0) model.fill(only,batch);
-            else model.alone(only,floor);
-        } else if (a->token>=0 && b->token>=0) model.together(*a,*b,floor);
-        else if (a->token<0 && b->token<0) {
-            auto& current = *slots[turn++%2];
-            model.fill(current,512);
-            // Give the peer a chance to finish prefill before spending a
-            // full solo draft window on a possibly very short answer.
-            if (current.token>=0) turn = 0;
+            else model.alone(only);
+        } else if (a->token>=0 && b->token>=0) {
+            owed = 0;
+            model.together(*a,*b);
+        } else if (a->token<0 && b->token<0) {
+            // Neither waits on a tile's latency: read the shorter one first.
+            owed = 0;
+            auto left = [&](Decoder::Stream& s) {
+                return s.prompt.size() - (s.started ? model.held(s.id) : model.reusable(s.id,s.prompt));
+            };
+            const bool first = left(*a)<=left(*b);
+            auto& waiting = *(first ? b : a);
+            model.fill(*(first ? a : b),batch);
+            if (frontend && Clock::now()-waiting.heard>std::chrono::seconds(30)) model.progress(waiting);
         } else {
             auto& ready = *(a->token>=0 ? a : b);
             auto& waiting = *(a->token<0 ? a : b);
-            if (!waiting.started) turn = 0;
-            if (turn++%2) model.alone(ready,floor);
-            else model.fill(waiting,64);
+            const auto start = Clock::now();
+            const bool decode = owed>0;
+            if (decode) model.alone(ready);
+            else model.fill(waiting,shared);
+            const double ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            owed += decode ? -ms : ms;
         }
     }
 }
@@ -1701,10 +1794,10 @@ int main(int argc, char** argv) try {
         native::Vision(gpu, pack).dump(rgb, size, output);
         return 0;
     }
-    native::require(!dual || (b6 && !images && !frontend && !dump.is_open() && ctx <= 262144 && depth == 5),
-                    "--dual requires B6 depth 5, native text protocol and <=262144 tokens per slot");
+    native::require(!dual || (b6 && !images && !dump.is_open() && ctx <= 262144 && depth == 5),
+                    "--dual requires B6 depth 5, text only and <=262144 tokens per slot");
     native::Decoder model(modules, pack, ctx, dfly || b6, b6Pack, depth, images, dual);
-    if (dual) native::serveDual(model, ctx, floor);
+    if (dual) native::serveDual(model, ctx, floor, frontend);
     else native::serve(model, ctx, dump, dfly || b6, b6, depth, floor, frontend);
 } catch (const std::exception& e) {
     std::cerr << "hy4: " << e.what() << '\n';
