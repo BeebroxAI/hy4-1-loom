@@ -748,8 +748,10 @@ if __name__ == '__main__':
     iq4()
     q5()
     dot()
-    matrix.offsets()
+    for job in matrix.JOBS:
+        matrix.offsets(job)
     matrix.gather()
+    matrix.gather(cached=True)
     for fmt in ('iq4', 'q5'):
         kernel(fmt, True)
         kernel(fmt, False)
@@ -757,8 +759,11 @@ if __name__ == '__main__':
         kernel(fmt, False, paired=True)
         grouped(fmt, True)
         grouped(fmt, False)
-        matrix.kernel(fmt, True)
-        matrix.kernel(fmt)
+        for job in matrix.JOBS:
+            for gate in (True, False):
+                matrix.kernel(fmt, gate, job)
+                if fmt == 'q5':
+                    matrix.kernel(fmt, gate, job, cached=True)
     for width in WIDE_ROWS:
         bucket(width)
     for width in (2, 3, 4, 5, 6, 8, 16):

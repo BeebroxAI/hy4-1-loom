@@ -40,9 +40,18 @@ def activation_tiles(starts='%tiles'):
   %scales = buffer.view %tiles[%do] : buffer -> view<4608x48x2x8xf32>""")
 
 
-def offsets():
+JOBS = (128, 512)
+
+
+def suffix(job):
+    return '' if job == 128 else f'_j{job}'
+
+
+def offsets(job):
+    name = 'expert_offsets' + suffix(job)
     # One wave per exclusive prefix. Each lane handles every 32nd count.
-    print("""kernel.def export("expert_offsets") @expert_offsets() {
+    print(f'kernel.def export("{name}") @{name}() {{')
+    print("""
   %n = index.constant 512 : index
   %one = index.constant 1 : index
   %wave = index.constant 32 : index
@@ -60,8 +69,8 @@ def offsets():
   %z = scalar.constant 0 : i32
   %pad = scalar.constant 15 : i32
   %four = scalar.constant 4 : i32
-  %padjob = scalar.constant 127 : i32
-  %seven = scalar.constant 7 : i32
+  %padjob = scalar.constant """ + str(job-1) + """ : i32
+  %shift = scalar.constant """ + str(job.bit_length()-1) + """ : i32
   %total, %prior = scf.for %i = [%lane to %id step %c32](%s = %z : i32, %j = %z : i32) -> (i32, i32) {
     %ix = index.assume %i [range(%i, 0, 511)] : index
     %len = view.load %iv[%ix, 4096] : view<512x4097xi32> -> i32
@@ -69,7 +78,7 @@ def offsets():
     %count = scalar.shrui %round, %four : i32
     %sum = scalar.addi %count, %s : i32
     %padded = scalar.addi %len, %padjob : i32
-    %tasks = scalar.shrui %padded, %seven : i32
+    %tasks = scalar.shrui %padded, %shift : i32
     %next = scalar.addi %j, %tasks : i32
     scf.yield %sum, %next : i32, i32
   }
@@ -77,7 +86,7 @@ def offsets():
   %prefix = kernel.subgroup.reduce<addi> %prior : i32
   %length = view.load %iv[%id, 4096] : view<512x4097xi32> -> i32
   %p = scalar.addi %length, %padjob : i32
-  %pieces = scalar.shrui %p, %seven : i32
+  %pieces = scalar.shrui %p, %shift : i32
   %rank = index.cast %lane : index to i32
   %live = scalar.cmpi slt, %rank, %pieces : i32
   scf.if %live {
@@ -104,10 +113,22 @@ def offsets():
 }""")
 
 
-def gather():
+# Both sum planes live after the gathered activations in hidden (512 MiB).
+# The gate writes a separate plane: its input is still live in other CTAs.
+def sums_view(buffer, tag, output=False):
+    entries = 4608*48*16
+    offset = SCALE_OFFSET + entries*4 + (entries*8 if output else 0)
+    assert offset + entries*8 <= 512*1024**2
+    print(f"""  %{tag}off = index.constant {offset} : offset
+  %{tag} = buffer.view %{buffer}[%{tag}off] : buffer -> view<4608x48x2x2x8xf32>""")
+
+
+def gather(cached=False):
     # Copy the latent once per route into WMMA order, not once per 32
     # output channels. Pad the final fragment with the expert's first row.
-    print("""kernel.def export("expert_gather") @expert_gather() {
+    name = 'expert_gather_sums' if cached else 'expert_gather'
+    print(f'kernel.def export("{name}") @{name}() {{')
+    print("""
   %groups = index.constant 3 : index
   %experts = index.constant 512 : index
   %nt = index.constant 256 : index
@@ -122,6 +143,8 @@ def gather():
   %qv = buffer.view %q[%off] : buffer -> view<4096x1024x32xi8>
   %dv = buffer.view %d[%off] : buffer -> view<4096x1024xf32>""")
     activation_tiles('%startsbuf')
+    if cached:
+        sums_view('tiles', 'sums')
     print("""  %c0 = index.constant 0 : index
   %c2 = index.constant 2 : index
   %c16 = index.constant 16 : index
@@ -149,21 +172,30 @@ def gather():
     %x = vector.load %qv[%t, %k, 0] : view<4096x1024x32xi8> -> vector<32xi8>
     %scale = view.load %dv[%t, %k] : view<4096x1024xf32> -> f32
     vector.store %x, %codes[%tile, %k, %lane, 0] : vector<32xi8>, view<4608x48x16x32xi8>
-    view.store %scale, %scales[%tile, %k, %odd, %reg] : f32, view<4608x48x2x8xf32>
-  }
+    view.store %scale, %scales[%tile, %k, %odd, %reg] : f32, view<4608x48x2x8xf32>""")
+    if cached:
+        print("""    %ones = vector.splati 1 : vector<32xi8>
+    %lo, %hi = func.call @expert_dot(%ones, %x) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)""")
+        for h in range(2):
+            print(f"""    %sum{h} = scalar.sitofp %{'hi' if h else 'lo'} : i32 to f32
+    view.store %sum{h}, %sums[%tile, %k, %odd, {h}, %reg] : f32, view<4608x48x2x2x8xf32>""")
+    print("""  }
   kernel.return
 }""")
 
 
-def kernel(fmt, gate=False):
+def kernel(fmt, gate, job, cached=False):
     roles = 'gu' if gate else 'a'
     args = 'wg wu plan inputs tiles' if gate else 'wa plan tiles y'
+    if cached and not gate:
+        args += ' inputs'
     # Each IQ4 down wave covers four of the original sixteen K lanes.
     # Fold XOR 8 then 4 before LDS. Gate carries two projections, so keep
     # eight waves to avoid spilling; Q5 has per-half minima as well.
     lanes = (8 if gate else 4) if fmt == 'iq4' else 16
     columns = 32 if gate else 16
     name = f'expert_{"gate" if gate else "down"}_{fmt}_wmma'
+    name += suffix(job) + ('_sums' if cached else '')
     print(f"""kernel.def export("{name}") @{name}() {{
   %nx = index.constant {1536//columns} : index
   %ny = index.constant 1024 : index
@@ -200,6 +232,10 @@ def kernel(fmt, gate=False):
   %buf = buffer.alloca<workgroup> align(16) %bytes : buffer
   %lds = buffer.view %buf[%off] : buffer -> view<{len(roles)}x{columns//16}x{lanes}x8x32xf32>""")
     activation_tiles()
+    if cached:
+        sums_view('inputs', 'sums', output=not gate)
+        if gate:
+            sums_view('inputs', 'out_sums', output=True)
     if gate:
         print("""  %qv = buffer.view %inputs[%qo] : buffer -> view<4608x48x16x32xi8>
   %dv = buffer.view %inputs[%do] : buffer -> view<4608x48x2x8xf32>""")
@@ -210,8 +246,8 @@ def kernel(fmt, gate=False):
         print(f'  %src{i} = scalar.constant {i} : i32')
 
     def products():
-        # Compact nonempty experts into 128-route jobs. At most 512
-        # experts plus floor(16*width/128) extra jobs can be live.
+        # At most 512 + floor(16*width/job) descriptors; one wave per
+        # expert can emit all 32 pieces even with 4096 picks at job=128.
         print("""  %iv = buffer.view %plan[%off] : buffer -> view<512x4097xi32>
   %workoff = index.constant 8390656 : offset
   %jobs = buffer.view %plan[%workoff] : buffer -> view<1025xi32>
@@ -223,11 +259,11 @@ def kernel(fmt, gate=False):
   %job = scalar.assume %rawjob [range(%rawjob, 0, 16383)] : i32
   %task = index.cast %job : i32 to index
   %c512 = index.constant 512 : index
-  %c128 = index.constant 128 : index
+  %span = index.constant """ + str(job) + """ : index
   %by = index.rem %task, %c512 : index
   %piece = index.div %task, %c512 : index
-  %begin = index.mul %piece, %c128 : index
-  %jobend = index.add %begin, %c128 : index
+  %begin = index.mul %piece, %span : index
+  %jobend = index.add %begin, %span : index
   %ne = view.load %iv[%by, 4096] : view<512x4097xi32> -> i32
   %population = index.cast %ne : i32 to index
   %n = index.min %jobend, %population : index
@@ -281,13 +317,20 @@ def kernel(fmt, gate=False):
                         activation(j, superblocks[j])
                     print('  scf.schedule.fence')
             else:
-                if lanes==4 and s%3==2:
-                    # Bound live down fragments without reloading weights.
+                if (lanes==4 or (cached and gate)) and s%3==2:
+                    # Q5 gate needs <=192 VGPRs to fit its 32-wave CTA.
+                    # Delay the third fragment until the first pair retires.
                     print('  scf.schedule.fence')
                 activation(s, sb)
             for i in range(8):
                 print(f'  %dx{s}_{i} = vector.extract %dx{s}[{i}] : vector<8xf32> -> f32')
-            if fmt == 'q5':
+            if cached:
+                for h, half in enumerate(('lo', 'hi')):
+                    tag = f'sum{half}{s}'
+                    print(f'  %{tag} = vector.load %sums[%tile, %k{s}, %parity, {h}, 0] : view<4608x48x2x2x8xf32> -> vector<8xf32>')
+                    for i in range(8):
+                        print(f'  %{tag}_{i} = vector.extract %{tag}[{i}] : vector<8xf32> -> f32')
+            elif fmt == 'q5':
                 print(f"""  %ones{s} = vector.splati 1 : vector<32xi8>
   %lo{s}, %hi{s} = func.call @expert_dot(%ones{s}, %x{s}) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)""")
                 for h in ('lo','hi'):
@@ -399,10 +442,25 @@ def kernel(fmt, gate=False):
       %bits = scalar.bitcast %rounded : f32 to i32
       %code = scalar.trunci %bits : i32 to i8
       view.store %code, %codes[%tile, %bx, %local, %thread] : i8, view<4608x48x16x32xi8>
-      %leader = index.cmp eq, %thread, %c0 : index
-      scf.if %leader {
-        view.store %scale, %scales[%tile, %bx, %pair, %reg] : f32, view<4608x48x2x8xf32>
-      }""")
+      %leader = index.cmp eq, %thread, %c0 : index""")
+            if cached:
+                # The rounded float's bit pattern minus the bias bits is
+                # exactly the signed int8 code, including negative values.
+                print("""      %biasbits = scalar.bitcast %bias : f32 to i32
+      %signed = scalar.subi %bits, %biasbits : i32
+      %intzero = scalar.constant 0 : i32
+      %lower = scf.select %odd, %intzero, %signed : i32
+      %upper = scf.select %odd, %signed, %intzero : i32
+      %losum = kernel.subgroup.reduce<addi> %lower : i32
+      %hisum = kernel.subgroup.reduce<addi> %upper : i32
+      %lof = scalar.sitofp %losum : i32 to f32
+      %hif = scalar.sitofp %hisum : i32 to f32""")
+            print("""      scf.if %leader {
+        view.store %scale, %scales[%tile, %bx, %pair, %reg] : f32, view<4608x48x2x8xf32>""")
+            if cached:
+                for h, half in enumerate(('lo', 'hi')):
+                    print(f'        view.store %{half}f, %out_sums[%tile, %bx, %pair, {h}, %reg] : f32, view<4608x48x2x2x8xf32>')
+            print('      }')
         else:
             print("""      %dest = index.assume %dst [range(%dst, 0, 4095)] : index
       %addr = view.load %iv[%by, %dest] : view<512x4097xi32> -> i32

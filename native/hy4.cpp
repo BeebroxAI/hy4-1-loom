@@ -12,7 +12,11 @@
 #include <span>
 
 namespace native {
-constexpr int vocab = 120832;
+
+inline size_t envSize(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::stoull(v) : 0;
+}constexpr int vocab = 120832;
 constexpr unsigned indexedLimit = 2048;
 constexpr int denseDepth = 3, maxDraft = 5, eos = 120025;
 struct Layer { Ptr cache{}, ring{}, pooled{}, picks{}; };
@@ -57,6 +61,18 @@ public:
             if (!more()) return false;
         }
     }
+    bool available() {
+        // A token list can span many pipe reads. Don't run a decode round
+        // for every fragment, or block an active peer on an incomplete line.
+        pollfd fd{STDIN_FILENO, POLLIN, 0};
+        size_t start = 0;
+        while (buffer.find('\n',start)==string::npos) {
+            if (poll(&fd,1,0)<=0) return false;
+            start = buffer.size();
+            if (!more()) buffer += "\nQUIT\n";
+        }
+        return true;
+    }
     bool cancelled() {
         if (buffer.size() < 5) {
             pollfd fd{STDIN_FILENO, POLLIN, 0};
@@ -86,7 +102,9 @@ class Decoder {
     Staging staging;
     Engram eg;
     int capacity;
-    Layer layers[Weights::layers];
+    Layer banks[2][Weights::layers];
+    unsigned active = 0;
+    Layer* layers = banks[0];
     struct Plan {
         std::vector<Dispatch> ops;
         size_t rows[4]{}, head = 0;
@@ -94,11 +112,39 @@ class Decoder {
     struct Plans {
         Plan single, prefill[prefillWidths.size()];
         Plan verify[maxDraft];
-    } shortContext, early, sparse;
+    } shortContext[2], early[2], sparse[2];
     struct DraftPlan {
         Plan work;
         size_t feature, end[maxDraft];
-    } draft[maxDraft];
+    } draft[2][maxDraft];
+    struct Session {
+        std::vector<int> parked;
+        size_t written = 0;
+        unsigned anchor = 0;
+        Ptr feature{};
+    } sessions[2];
+    std::map<Ptr,Ptr> secondBank;
+    std::map<std::array<unsigned,4>,Plan> jointPlans;
+    std::ofstream trace;
+    Ptr tracedIds{};
+    static constexpr unsigned routeLayers = Weights::layers-1;
+    void activate(unsigned id) {
+        if (active == id) return;
+        auto& old = sessions[active];
+        old.parked.swap(history);
+        old.written = written;
+        old.anchor = lastSlot;
+        active = id;
+        layers = banks[id];
+        auto& next = sessions[id];
+        history.swap(next.parked);
+        written = next.written;
+        lastSlot = next.anchor;
+    }
+    void saveAnchor() {
+        check(hipMemcpyAsync(sessions[active].feature, row(act,lastSlot), 3072*sizeof(float),
+                             hipMemcpyDeviceToDevice, gpu.stream), "save draft feature");
+    }
     const bool dfly, b6;
     const int depth;
     unsigned lastSlot = 0;
@@ -112,7 +158,21 @@ class Decoder {
     // the exact causal kernel unless explicitly requested for prefill.
     const bool matrixSwa = std::getenv("HY4_NATIVE_SWA_WMMA") &&
         std::string_view(std::getenv("HY4_NATIVE_SWA_WMMA")) == "1";
+    const bool swaSp = std::getenv("HY4_NATIVE_SWA_SP") &&
+        std::string_view(std::getenv("HY4_NATIVE_SWA_SP")) == "1";
+    const char* ejEnv = std::getenv("HY4_NATIVE_EXPERT_JOB");
+    const bool bigJobs = ejEnv && std::string_view(ejEnv) == "512";
+    const bool q5Sums = std::getenv("HY4_NATIVE_Q5_SUMS") && std::string_view(std::getenv("HY4_NATIVE_Q5_SUMS")) == "1";
+    const bool q8U18 = std::getenv("HY4_NATIVE_Q8_U18") && std::string_view(std::getenv("HY4_NATIVE_Q8_U18")) == "1";
     const bool sparseFused = std::getenv("HY4_NATIVE_SPARSE_FUSED") && std::string(std::getenv("HY4_NATIVE_SPARSE_FUSED")) != "0";
+    const bool ixT2 = std::getenv("HY4_NATIVE_IX_T2") && std::string_view(std::getenv("HY4_NATIVE_IX_T2")) == "1";
+    const bool sparseWmma = std::getenv("HY4_NATIVE_SPARSE_WMMA") && std::string_view(std::getenv("HY4_NATIVE_SPARSE_WMMA")) == "1";
+    // Bit-exact prefill kernels, one bit per session bank so a single
+    // process can compare both plans on the same weights.
+    const size_t prefillV2 = envSize("HY4_NATIVE_PREFILL_V2");
+    bool anyCacheAllocated = false;
+    double draftSegMs[16]{};
+    int draftSegCount[16]{}, draftCalls = 0, draftSyncs = 0;
     size_t written = 0;
     std::vector<uint8_t> imageKey;
     size_t imageStart = SIZE_MAX;
@@ -371,11 +431,17 @@ class Decoder {
             int h = weight("attn_k_b").heads;
             Layer& l = layers[i];
             if (!l.cache) {
-                l.cache = gpu.alloc(size_t(h == 32 ? capacity : ringRows) * 576 * 2);
+                const bool firstCache = !anyCacheAllocated;
+                anyCacheAllocated = true;
+                if (firstCache && envSize("HY4_L2_SKEW_MB")) gpu.alloc(envSize("HY4_L2_SKEW_MB") << 20);
+                const size_t cpad = (h == 32 ? envSize("HY4_CACHE_PAD_MB") : 0) << 20;
+                l.cache = gpu.alloc(size_t(h == 32 ? capacity : ringRows) * 576 * 2 + cpad);
                 l.picks = dfly && i >= (b6 ? 33 : 25) && i%4 == 1 ? scratch(2049 * sizeof(int)) : keys;
                 if (h == 32 && capacity > int(indexedLimit)) {
                     l.ring = gpu.alloc((ringRows / 4) * 3 * 256 * sizeof(float));
-                    l.pooled = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float));
+                    if (envSize("HY4_POOL_SKEW_MB")) gpu.alloc(envSize("HY4_POOL_SKEW_MB") << 20);
+                    l.pooled = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float) +
+                                         (envSize("HY4_POOL_PAD_KB") << 10));
                 }
             }
             if (hasEngram(i)) {
@@ -402,13 +468,41 @@ class Decoder {
         return static_cast<char*>(buffer) + slot * strides.at(buffer);
     }
     void tile(const Plan& source, Plan& dest, unsigned width, bool verify = false,
-              bool shortWindow = false, bool saturated = false) {
+              bool shortWindow = false, bool saturated = false, unsigned split = 0, unsigned sparseMask = 0) {
         const bool wide = width >= 32;
+        const bool v2 = wide && !verify && (prefillV2 >> active & 1);
         auto emit = [&](size_t first, size_t end, unsigned slot, unsigned rows = 1) {
             for (size_t j = first; j < end; ++j) {
                 Dispatch cmd = source.ops[j];
+                if (split) {
+                    const bool second = slot >= split;
+                    if (second) for (auto& arg : cmd.args)
+                        if (auto it = secondBank.find(arg); it != secondBank.end()) arg = it->second;
+                    if (!(sparseMask & (1u << second))) {
+                        if (cmd.name == "attend_32" || cmd.name == "short_32") cmd.args[4] = keys;
+                        if (cmd.name == "combine_32") cmd.args[2] = keys;
+                    }
+                }
+                // Exact 2-pool-tile indexer score for wide prefill passes only.
+                // Verification (rows 2..6, verify=true) keeps stock score_wide.
+                if (ixT2 && !verify && cmd.name == "hy4_ix_score" && rows > 1) {
+                    cmd.name = "hy4_ix_score_t2_h16";
+                    cmd.fn = gpu.resolve(cmd.name);
+                    cmd.extent = Size::Pools64;
+                    cmd.rows = rows;
+                    cmd.slot = slot;
+                    for (auto& arg : cmd.args) {
+                        if (auto it = strides.find(arg); it != strides.end())
+                            arg = static_cast<char*>(arg) + slot * it->second;
+                    }
+                    dest.ops.push_back(std::move(cmd));
+                    continue;
+                }
                 if (rows > 1) {
-                    cmd.name = cmd.name.starts_with("hy4_ix_") ? cmd.name + "_wide" : "batched_" + cmd.name;
+                    if (v2 && cmd.name == "hy4_ix_select") cmd.name = "hy4_ix_select_r13";
+                    else if (cmd.name.starts_with("hy4_ix_")) cmd.name += "_wide";
+                    else if (!cmd.name.starts_with("store_") && !cmd.name.starts_with("short_"))
+                        cmd.name = "batched_" + cmd.name;
                     if (wide && cmd.name == "batched_attend_32") {
                         cmd.name = "batched_quad_32";
                         cmd.y /= 4;
@@ -425,6 +519,13 @@ class Decoder {
                 dest.ops.push_back(std::move(cmd));
             }
         };
+        // A mixed batch uses the sparse source plan. Supply dense key lists
+        // only on the short side; sparse scoring must never see <511 groups.
+        if (split && sparseMask && sparseMask != 3) {
+            for (unsigned s=0; s<width; ++s) if (!(sparseMask & (1u << (s>=split))))
+                dest.ops.push_back({gpu.resolve("hy4_ix_dense"),8,1,256,Size::Fixed,
+                                    {row(input,s),row(keys,s)},"hy4_ix_dense",s});
+        }
         size_t first = 0;
         for (int section = 0; section <= 4 + int(verify); ++section) {
             const size_t end = section < 4 ? source.rows[section] : section == 4 ? source.head : source.ops.size();
@@ -469,8 +570,11 @@ class Decoder {
                     for (unsigned base=0; base<width; base+=rows) {
                         dest.ops.push_back({gpu.resolve(pack), k*h/256, rows/32, 256, Size::Fixed,
                                             {row(op.args[1],base), row(op.args[2],base), matrixX, matrixD}, pack});
-                        dest.ops.push_back({gpu.resolve(project), n/32, rows/32, 256, Size::Fixed,
-                                            {packed, matrixX, matrixD, row(op.args[3],base)}, project});
+                        const bool u18 = q8U18 && rows == 1024 &&
+                            ((k == 3072 && (n == 17984 || n == 9792)) || (k == 16384 && n == 3072));
+                        const string projectUse = u18 ? "w2_u18_" + to_string(k) + "_" + to_string(n) : project;
+                        dest.ops.push_back({gpu.resolve(projectUse), u18 ? 4u : n/32, u18 ? n/32 : rows/32, 256, Size::Fixed,
+                                            {packed, matrixX, matrixD, row(op.args[3],base)}, projectUse});
                     }
                     first = i+1;
                     continue;
@@ -478,7 +582,10 @@ class Decoder {
                 if (sparseIndex) {
                     require(i+2 < end && source.ops[i+1].name == "hy4_ix_score" &&
                             source.ops[i+2].name == "hy4_ix_select", "incomplete sparse index");
-                    for (unsigned base = 0; base < width; base += attentionRows)
+                    if (split) {
+                        if (sparseMask & 1) emit(i,i+3,0,split);
+                        if (sparseMask & 2) emit(i,i+3,split,width-split);
+                    } else for (unsigned base = 0; base < width; base += attentionRows)
                         emit(i, i+3, base, std::min(attentionRows, width-base));
                     i += 2;
                     first = i+1;
@@ -487,10 +594,25 @@ class Decoder {
                 if (attention) {
                     require(i+1 < end && source.ops[i+1].name.starts_with("combine_"), "unpaired attention");
                     if (wide && name == "attend_64" && matrixSwa) {
-                        dest.ops.push_back({gpu.resolve("batched_values_64"),width+511,1,512,Size::Fixed,
-                                            {input,op.args[2],matrixW},"batched_values_64"});
-                        dest.ops.push_back({gpu.resolve("batched_matrix_64"),4,1,512,Size::Fixed,
-                                            {absorbed,rope,op.args[2],input,matrixW,op.args[5],query},"batched_matrix_64",0,width});
+                        if (swaSp) {
+                            dest.ops.push_back({gpu.resolve("batched_values_sp_64"),width+511,1,512,Size::Fixed,
+                                                {input,op.args[2],matrixW},"batched_values_sp_64"});
+                            if (v2) {
+                                dest.ops.push_back({gpu.resolve("batched_matrix_pack_sp_64"),4,1,512,Size::Fixed,
+                                                    {absorbed,rope,op.args[2],input,matrixW,op.args[5],q,d},
+                                                    "batched_matrix_pack_sp_64",0,width});
+                                ++i;
+                                first = i+1;
+                                continue;
+                            }
+                            dest.ops.push_back({gpu.resolve("batched_matrix_sp_64"),4,1,512,Size::Fixed,
+                                                {absorbed,rope,op.args[2],input,matrixW,op.args[5],query},"batched_matrix_sp_64",0,width});
+                        } else {
+                            dest.ops.push_back({gpu.resolve("batched_values_64"),width+511,1,512,Size::Fixed,
+                                                {input,op.args[2],matrixW},"batched_values_64"});
+                            dest.ops.push_back({gpu.resolve("batched_matrix_64"),4,1,512,Size::Fixed,
+                                                {absorbed,rope,op.args[2],input,matrixW,op.args[5],query},"batched_matrix_64",0,width});
+                        }
                         dest.ops.push_back({gpu.resolve("pack_32768"),256,1,128,Size::Fixed,
                                             {query,q,d},"pack_32768",0,width});
                     } else if (wide && name == "attend_64" && !shortWindow) {
@@ -507,6 +629,10 @@ class Decoder {
                         cmd.extent = Size::Fixed;
                         cmd.args[6] = q;
                         cmd.args[7] = d;
+                    } else if (wide && name == "attend_32" && sparseWmma) {
+                        dest.ops.push_back({gpu.resolve("sparse_wmma_u_d16"), 2, 1, 256, Size::Fixed,
+                                            {op.args[0], op.args[1], op.args[2], op.args[4], op.args[5], q, d},
+                                            "sparse_wmma_u_d16", 0, width});
                     } else if (wide && name == "attend_32" && sparseFused) {
                         dest.ops.push_back({gpu.resolve("batched_fs2_g4_d4_32"), 1, 1, 256, Size::Fixed,
                                             {op.args[0], op.args[1], op.args[2], op.args[4], op.args[5], q, d},
@@ -515,7 +641,10 @@ class Decoder {
                         // Partial results take up to 4.2 MB a row. Keep a pass
                         // inside the 32 MB cache until combine has read them.
                         const unsigned span = !wide ? attentionRows : saturated ? 4 : 8;
-                        for (unsigned base = 0; base < width; base += span)
+                        if (split) {
+                            emit(i,i+2,0,split);
+                            emit(i,i+2,split,width-split);
+                        } else for (unsigned base = 0; base < width; base += span)
                             emit(i, i+2, base, std::min(span, width-base));
                     }
                     ++i;
@@ -533,14 +662,23 @@ class Decoder {
                     string schedule = "b" + to_string(width) + (wide ? "_expert_bucket" : string("_expert") + sharing);
                     dest.ops.push_back({gpu.resolve(schedule), wide ? 512u : width*16, 1, wide ? std::min(width,1024u) : 32u,
                                         Size::Fixed, {ids, routes}, schedule});
-                    if (matrixExperts) dest.ops.push_back({gpu.resolve("expert_offsets"),512,1,32,Size::Fixed,
-                                                      {routes,matrixW},"expert_offsets"});
+                    const string jobSuf = (matrixExperts && bigJobs) ? "_j512" : "";
+                    if (matrixExperts) dest.ops.push_back({gpu.resolve("expert_offsets" + jobSuf),512,1,32,Size::Fixed,
+                                                      {routes,matrixW},"expert_offsets" + jobSuf});
                     // The gate projection is dead after route_pack. Reuse its
                     // plane for inputs; matrixW holds offsets and gate output.
-                    if (matrixExperts) dest.ops.push_back({gpu.resolve("expert_gather"),3,512,256,Size::Fixed,
-                                                      {routes,matrixW,latentQ,latentD,hidden},"expert_gather"});
+                    const bool sumsQ5 = q5Sums && !name.ends_with("iq4");
+                    const string gatherName = (bigJobs && sumsQ5) ? "expert_gather_sums" : "expert_gather";
+                    if (matrixExperts) dest.ops.push_back({gpu.resolve(gatherName),3,512,256,Size::Fixed,
+                                                      {routes,matrixW,latentQ,latentD,hidden},gatherName});
                 }
                 if (matrixExperts && name=="pack_24576") {
+                    first = i+1;
+                    continue;
+                }
+                if (split && (name.starts_with("store_") || name.starts_with("short_"))) {
+                    emit(i,i+1,0,split);
+                    emit(i,i+1,split,width-split);
                     first = i+1;
                     continue;
                 }
@@ -549,6 +687,13 @@ class Decoder {
                     cmd.name = "bfmv_router";
                     cmd.fn = gpu.resolve(cmd.name);
                     cmd.x = 32;
+                    cmd.rows = width/4;
+                } else if (v2 && width%4==0 && name=="bfmv_1024_2048") {
+                    cmd.name = "bfmv_ix_c1_u4";
+                    cmd.fn = gpu.resolve(cmd.name);
+                    cmd.x = 512;
+                    cmd.y = 1;
+                    cmd.threads = 128;
                     cmd.rows = width/4;
                 } else if (gemv) {
                     cmd.name = (wide ? "wide_" : "b" + to_string(width) + "_") + name;
@@ -570,16 +715,17 @@ class Decoder {
                     cmd.rows = width;
                     if (pairGate || name.starts_with("expert_down_")) {
                         if (matrixExperts) {
-                            cmd.name += "_wmma";
+                            const bool sumsUse = bigJobs && q5Sums && !name.ends_with("iq4");
+                            cmd.name += string("_wmma") + (bigJobs ? "_j512" : "") + (sumsUse ? "_sums" : "");
                             cmd.x = pairGate ? 48 : 96;
                             cmd.threads = name.ends_with("iq4") ? (pairGate ? 512 : 128) : (pairGate ? 1024 : 512);
                             if (pairGate) cmd.args = {op.args[0],op.args[1],routes,hidden,matrixW};
-                            else cmd.args = {op.args[0], routes, matrixW, down};
+                            else cmd.args = {op.args[0], routes, matrixW, down, sumsUse ? hidden : nullptr};
                         } else cmd.name += sharing;
                         cmd.fn = gpu.resolve(cmd.name);
                         cmd.args[pairGate ? 2 : 1] = routes;
                         if (wide) {
-                            cmd.y = matrixExperts ? 512+width/8 : 512;
+                            cmd.y = matrixExperts ? (bigJobs ? 512+width/32 : 512+width/8) : 512;
                             cmd.rows = 1;
                         }
                     }
@@ -623,7 +769,7 @@ class Decoder {
     // Both drafters write only beyond the committed KV prefix. Verification
     // replaces the temporary rows in order before the target reads them.
     void buildDraft(int width, Ptr lists, Ptr block) {
-        auto& program = draft[width-2];
+        auto& program = draft[active][width-2];
         plan = &program.work;
         const string top = b6 ? "model." : "model.dfly_layers.";
         const string layerBase = b6 ? "model.layers." : top;
@@ -766,26 +912,42 @@ public:
     size_t reused = 0;
     std::unique_ptr<Vision> vision;
     Decoder(const fs::path& modules, const fs::path& pack, int context, bool enableDraft, const fs::path& b6Pack,
-            int limit, bool images) :
-        gpu(modules, images), weights(gpu, pack, context, 3 + (images ? 2 : 0) +
+            int limit, bool images, bool dual) :
+        gpu(modules, images), weights(gpu, pack, context * (dual ? 2 : 1), 3 + (images ? 2 : 0) +
                                     (!b6Pack.empty() ? 4 : enableDraft ? 1 : 0)),
         eg(pack.string(), weights.table.string(), weights.tableOffset), capacity(context),
         dfly(enableDraft), b6(!b6Pack.empty()), depth(limit) {
         float freq[32];
         for (int i = 0; i < 32; ++i) freq[i] = powf(powf(1e7f, -2.f / 64), float(i));
         check(hipMemcpy(sinksFreq, freq, sizeof(freq), hipMemcpyHostToDevice), "position frequencies");
-        history.reserve(capacity);
         strides.emplace(input, sizeof(Input));
         strides.emplace(result, sizeof(Input));
-        build(shortContext, false, true);
-        if (context > 128) build(early, false, false);
-        if (context > int(indexedLimit)) build(sparse, true, false);
+        for (unsigned id = 0; id < (dual ? 2u : 1u); ++id) {
+            activate(id);
+            history.reserve(capacity);
+            build(shortContext[id], false, true);
+            if (context > 128) build(early[id], false, false);
+            if (context > int(indexedLimit)) build(sparse[id], true, false);
+            if (dual) sessions[id].feature = gpu.alloc(3072*sizeof(float));
+        }
+        if (dual) for (int i=0; i<Weights::layers; ++i) {
+            auto& a = banks[0][i]; auto& b = banks[1][i];
+            secondBank.emplace(a.cache,b.cache);
+            if (a.ring) secondBank.emplace(a.ring,b.ring);
+            if (a.pooled) secondBank.emplace(a.pooled,b.pooled);
+            if (a.picks != keys) secondBank.emplace(a.picks,b.picks);
+        }
+        activate(0);
         if (dfly) {
             if (b6) loadB6(weights, gpu, b6Pack);
             else loadDraft(weights, gpu, pack);
             Ptr lists = gpu.alloc((indexedLimit+maxDraft+2) * sizeof(int));
             Ptr block = b6 ? gpu.alloc((maxDraft+1)*576*2) : nullptr;
-            for (int n = 2; n <= depth+1; ++n) buildDraft(n, lists, block);
+            for (unsigned id = 0; id < (dual ? 2u : 1u); ++id) {
+                activate(id);
+                for (int n = 2; n <= depth+1; ++n) buildDraft(n, lists, block);
+            }
+            activate(0);
         }
         if (images) {
             vision = std::make_unique<Vision>(gpu, pack);
@@ -821,7 +983,7 @@ public:
         const double wait0 = waitMs, prefetch0 = prefetchMs;
         if (timing) stageMs += std::chrono::duration<double, std::milli>(launched-staged).count();
         const bool tiled = rows != 1;
-        auto& plans = pos + rows <= 128 ? shortContext : pos < indexedLimit ? early : sparse;
+        auto& plans = pos + rows <= 128 ? shortContext[active] : pos < indexedLimit ? early[active] : sparse[active];
         auto& current = !tiled ? plans.single : verify ? plans.verify[rows-2] :
                         plans.prefill[std::lower_bound(prefillWidths.begin(), prefillWidths.end(), rows) - prefillWidths.begin()];
         const size_t count = predict ? current.ops.size() : current.head;
@@ -900,6 +1062,21 @@ public:
         if (predict && (next < 0 || next >= vocab)) throw std::runtime_error("invalid logits");
         return next;
     }
+    struct Tile { size_t n; unsigned padding; };
+    Tile nextTile(size_t remaining, unsigned width) const {
+        size_t room = std::min(remaining, size_t(width));
+        if (history.size() < indexedLimit) {
+            room = std::min(room, indexedLimit-history.size());
+            if (history.size() < 128 && room < 192) room = std::min(room,128-history.size());
+        }
+        auto upper = std::upper_bound(prefillWidths.begin(), prefillWidths.end(), room);
+        size_t n = upper == prefillWidths.begin() ? 1 : upper[-1];
+        const unsigned end = history.size()<indexedLimit ? std::min(unsigned(capacity),indexedLimit) : unsigned(capacity);
+        if (room==remaining && room!=n && upper!=prefillWidths.end() && *upper>=384 &&
+            *upper<=width && *upper-room<=31 && history.size()+*upper <= end)
+            return {room,unsigned(*upper-room)};
+        return {n,0};
+    }
     int prefill(std::span<const int> prompt, int width = batch, Requests* requests = nullptr,
                 Pictures* images = nullptr, bool progress = false) {
         const auto started = progress ? Clock::now() : Clock::time_point{};
@@ -933,26 +1110,7 @@ public:
         // A resumed prompt may start off the wider tile boundaries.
         while (!prompt.empty()) {
             if (requests && requests->cancelled()) return -1;
-            size_t room = prompt.size();
-            if (history.size() < indexedLimit) {
-                room = std::min(room, indexedLimit-history.size());
-                // Only cross the short-attention boundary when a larger
-                // projection tile can actually consume the prefix.
-                if (history.size() < 128 && std::min(room,size_t(width)) < 192)
-                    room = std::min(room, 128-history.size());
-            }
-            room = std::min(room, size_t(width));
-            const auto upper = std::upper_bound(prefillWidths.begin(), prefillWidths.end(), room);
-            size_t n = upper == prefillWidths.begin() ? 1 : upper[-1];
-            // Finish a ragged prompt in one causal tile instead of launching
-            // several small plans. Never cross a cache or selection boundary.
-            unsigned padding = 0;
-            if (room==prompt.size() && room!=n && upper!=prefillWidths.end() &&
-                *upper>=384 && *upper<=unsigned(width) && *upper-room<=31 &&
-                history.size()+*upper <= (history.size()<indexedLimit ? std::min(unsigned(capacity),indexedLimit) : unsigned(capacity))) {
-                padding = *upper-room;
-                n = room;
-            }
+            auto [n,padding] = nextTile(prompt.size(),width);
             std::span<const int> lookahead;
             const size_t ahead = std::min(prompt.size()-n, size_t(width));
             if (n>=128 && ahead>=128)
@@ -1009,7 +1167,8 @@ public:
     }
     struct Confidence { float token, prefix; };
     int propose(int token, int limit, Confidence floor, int* out) {
-        auto& program = draft[limit-1];
+        ++draftCalls;
+        auto& program = draft[active][limit-1];
         auto* host = staging.host;
         host->start = history.size();
         host->source = lastSlot;
@@ -1018,7 +1177,7 @@ public:
             host[i].pos = host->start + i;
             host[i].token = i ? 120009 : token;
         }
-        program.work.ops[program.feature].args[0] = row(act,lastSlot);
+        program.work.ops[program.feature].args[0] = sessions[active].feature ? sessions[active].feature : row(act,lastSlot);
         // Avoid streaming another vocabulary head after a low-confidence
         // pick. Preserve the dense drafter's single-submit behavior.
         size_t dispatched = 0;
@@ -1027,8 +1186,13 @@ public:
         while (count < limit) {
             const size_t end = b6 ? program.end[count] : program.work.ops.size();
             if (dispatched < end) {
+                const auto segStart = Clock::now();
                 while (dispatched < end) program.work.ops[dispatched++].launch(gpu.stream, host->start);
                 gpu.finish();
+                const double segMs = std::chrono::duration<double, std::milli>(Clock::now()-segStart).count();
+                draftSegMs[std::min(count, 15)] += segMs;
+                draftSegCount[std::min(count, 15)] += 1;
+                draftSyncs += 1;
             }
             const auto& p = host[count];
             require(p.next >= 0 && p.next < vocab && p.probability >= 0 && p.probability <= 1, "invalid draft");
@@ -1085,7 +1249,204 @@ public:
         stats.widthMs[k+1] += verifyMs;
         return keep+1;
     }
+    struct Stream {
+        Sampler sampler;
+        std::vector<int> prompt;
+        unsigned id = 0, count = 0, sent = 0, cached = 0, joint = 0, solo = 0;
+        int token = -1;
+        bool draftEnabled = true, started = false, done = false;
+        Stats stats;
+        Clock::time_point start = Clock::now(), first;
+        void finish(const char* reason) {
+            using Ms = std::chrono::duration<double,std::milli>;
+            const auto now = Clock::now();
+            if (token < 0) first = now;
+            std::cout << "DONE " << id << ' ' << reason << ' ' << sent << ' ' << cached << ' '
+                      << Ms(first-start).count() << ' ' << Ms(now-first).count() << ' ' << joint << ' '
+                      << solo << ' ' << stats.accepted << ' ' << stats.offered << std::endl;
+            done = true;
+        }
+        void send(int t) {
+            require(t>=0 && t<vocab,"invalid dual pick");
+            if (token<0) first = Clock::now();
+            token = t;
+            if (t==eos) return finish("stop");
+            std::cout << "T " << id << ' ' << t << std::endl;
+            if (++sent == count) finish("length");
+        }
+    };
+    void fill(Stream& s, unsigned width) {
+        activate(s.id);
+        if (!s.started) {
+            auto hit = std::mismatch(s.prompt.begin(),s.prompt.end()-1,history.begin(),history.end());
+            s.cached = hit.first-s.prompt.begin();
+            if (written>ringRows && written-ringRows+windowRows>s.cached) s.cached = 0;
+            if (!s.cached) written = 0;
+            history.resize(s.cached);
+            s.started = true;
+        }
+        auto rest = std::span(s.prompt).subspan(history.size());
+        auto [n,pad] = nextTile(rest.size(),width);
+        const bool last = n==rest.size();
+        step(rest.first(n),last,false,nullptr,pad);
+        if (last) {
+            s.send(firstPick(s.sampler));
+            if (!s.done && s.draftEnabled) saveAnchor();
+        }
+    }
+    void alone(Stream& s, Confidence floor) {
+        activate(s.id);
+        int next[maxDraft+1];
+        unsigned room = std::min(s.count-s.sent,unsigned(depth+1));
+        int n = advance(s.token,{next,room},s.draftEnabled ? "spec=1" : "spec=0",floor,s.stats,s.sampler);
+        ++s.solo;
+        for (int i=0; i<n && !s.done; ++i) s.send(next[i]);
+        if (!s.done && s.draftEnabled) saveAnchor();
+    }
+    // Compare the live KV rows and complete pool tiles of two sessions that
+    // hold the same tokens. Any difference in a layer's output reaches the
+    // next layer's keys, so this checks the whole trunk bit for bit.
+    void compareBanks() {
+        activate(0);
+        const size_t n = history.size();
+        require(n && history == sessions[1].parked, "sessions hold different tokens");
+        std::vector<char> a, b;
+        auto same = [&](Ptr x, Ptr y, size_t bytes) {
+            a.resize(bytes); b.resize(bytes);
+            check(hipMemcpy(a.data(),x,bytes,hipMemcpyDeviceToHost),"compare bank 0");
+            check(hipMemcpy(b.data(),y,bytes,hipMemcpyDeviceToHost),"compare bank 1");
+        };
+        constexpr size_t rowBytes = 576*2;
+        size_t bytes = 0;
+        int bad = 0, firstBad = -1;
+        for (int i=0; i<Weights::layers; ++i) {
+            auto &x = banks[0][i], &y = banks[1][i];
+            bool ok = true;
+            if (x.pooled) {
+                same(x.cache,y.cache,n*rowBytes);
+                ok = a==b;
+                bytes += a.size();
+                if (n>=128) {
+                    same(x.pooled,y.pooled,n/128*32*128*sizeof(float));
+                    ok &= a==b;
+                    bytes += a.size();
+                }
+            } else {
+                same(x.cache,y.cache,ringRows*rowBytes);
+                for (size_t p = n>windowRows ? n-windowRows : 0; p<n; ++p)
+                    ok &= !std::memcmp(a.data()+p%ringRows*rowBytes,b.data()+p%ringRows*rowBytes,rowBytes);
+                bytes += std::min<size_t>(n,windowRows)*rowBytes;
+            }
+            if (!ok) { ++bad; if (firstBad<0) firstBad = i; }
+        }
+        std::cout << "CMP " << n << ' ' << bytes << ' ' << bad << ' ' << firstBad << std::endl;
+    }
+    void capture(bool on) {
+        if (!on) { trace.close(); return; }
+        if (!tracedIds) tracedIds = gpu.alloc(routeLayers*6*16*sizeof(int));
+        trace.open("dual_routes.bin",std::ios::binary);
+        require(bool(trace),"route capture open");
+    }
+    // Share projections and routed FFNs only. Each cache-bearing dispatch
+    // uses its own positions, cache bank and a contiguous slice of scratch.
+    void together(Stream& a, Stream& b, Confidence floor) {
+        Stream* stream[] = {&a,&b};
+        unsigned pos[2], width[2], mask = 0;
+        int window[2][maxDraft+1];
+        for (auto s : stream) {
+            activate(s->id);
+            const unsigned p = pos[active] = history.size();
+            if (p>=indexedLimit) mask |= 1u<<active;
+            const unsigned end = p<128 ? 128 : p<indexedLimit ? indexedLimit : unsigned(capacity);
+            width[active] = std::min({end-p,s->count-s->sent,s->draftEnabled ? 3u : 1u});
+        }
+        // Give unused rows to the peer. Never cross a plan boundary, even
+        // for proposals that will subsequently be rejected.
+        for (auto s : stream) {
+            const unsigned id = s->id, p = pos[id];
+            const unsigned end = p<128 ? 128 : p<indexedLimit ? indexedLimit : unsigned(capacity);
+            unsigned room = std::min({end-p,s->count-s->sent,6-width[1-id]});
+            window[id][0] = s->token;
+            activate(id);
+            width[id] = 1;
+            if (s->draftEnabled && room>1) width[id] += propose(s->token,room-1,floor,window[id]+1);
+        }
+        const unsigned split = width[0], rows = split+width[1];
+        const bool shortBoth = pos[0]+split<=128 && pos[1]+width[1]<=128;
+        activate(0);
+        auto& current = jointPlans[{split,rows,mask,unsigned(shortBoth)}];
+        if (current.ops.empty()) {
+            Plan source;
+            schedule(source,mask!=0,shortBoth,true);
+            tile(source,current,rows,true,shortBoth,false,split,mask);
+        }
+        for (unsigned id : {0u,1u}) {
+            activate(id);
+            for (unsigned j=0; j<width[id]; ++j) {
+                unsigned slot = (id ? split : 0)+j;
+                auto& host = staging.host[slot];
+                host.pos = history.size();
+                host.token = window[id][j];
+                history.push_back(host.token);
+                for (int m=0; m<4; ++m) eg.prepare(1+10*m,history,host.rows[m].data(),slot,rows);
+            }
+            written = std::max(written,history.size());
+        }
+        eg.submit(rows);
+        unsigned captured = 0;
+        size_t i = 0;
+        for (int section=0; section<=4; ++section) {
+            const size_t end = section<4 ? current.rows[section] : current.ops.size();
+            for (; i<end; ++i) {
+                auto& cmd = current.ops[i];
+                // Grid extents use absolute session positions, not scratch offsets.
+                unsigned p = cmd.slot<split ? pos[0]+cmd.slot : pos[1]+(cmd.slot-split);
+                cmd.launch(gpu.stream,p,true);
+                if (trace.is_open() && cmd.name=="route_pack") {
+                    require(captured<routeLayers,"too many route layers");
+                    check(hipMemcpyAsync(static_cast<int*>(tracedIds)+captured++*rows*16,ids,rows*16*sizeof(int),
+                                         hipMemcpyDeviceToDevice,gpu.stream),"capture routes");
+                }
+            }
+            if (section<4) eg.wait(section);
+        }
+        gpu.finish();
+        if (trace.is_open()) {
+            require(captured==routeLayers,"missing route layer");
+            int picked[routeLayers*6*16];
+            const size_t bytes = captured*rows*16*sizeof(int);
+            check(hipMemcpy(picked,tracedIds,bytes,hipMemcpyDeviceToHost),"read routes");
+            const unsigned header[] = {split,rows};
+            trace.write(reinterpret_cast<const char*>(header),sizeof(header));
+            trace.write(reinterpret_cast<const char*>(picked),bytes);
+            require(bool(trace),"route capture write");
+        }
+        for (auto s : stream) {
+            const unsigned id = s->id, base = id ? split : 0;
+            activate(id);
+            unsigned keep = 0;
+            ++s->joint;
+            s->stats.offered += width[id]-1;
+            for (;;) {
+                int t = pick(s->sampler,base+keep,pos[id]+keep+1);
+                s->send(t);
+                if (s->done || keep+1==width[id] || t!=window[id][keep+1]) break;
+                ++keep;
+                ++s->stats.accepted;
+            }
+            history.resize(pos[id]+1+keep);
+            lastSlot = base+keep;
+            if (!s->done && s->draftEnabled) saveAnchor();
+        }
+    }
     void metrics() const {
+        if (timing && draftCalls) {
+            std::cerr << "draftseg calls=" << draftCalls << " syncs=" << draftSyncs;
+            for (int c = 0; c < 16; ++c)
+                if (draftSegCount[c])
+                    std::cerr << " s" << c << "=" << draftSegMs[c] << "ms/" << draftSegCount[c];
+            std::cerr << '\n';
+        }
         if (timing) std::cerr << "decode host_wait_ms=" << waitMs << " stage_ms=" << stageMs << " hits=" << eg.hits()-hitStart
                               << " reads=" << eg.reads()-readStart << " read_ms=" << eg.readMs()-readMsStart
                               << " queue_drains=" << drained << " major_faults=" << majorFaults()-faults << '\n';
@@ -1108,6 +1469,75 @@ static std::vector<int> parseIds(std::string_view text) {
         ids.push_back(id);
         if (end == text.npos) return ids;
         text.remove_prefix(end+1);
+    }
+}
+
+// Tagged native protocol. Admission and cancellation occur only at completed
+// GPU work boundaries. No two host threads ever submit to the same scratch.
+static void serveDual(Decoder& model, int ctx, Decoder::Confidence floor) {
+    Requests requests;
+    std::unique_ptr<Decoder::Stream> slots[2];
+    std::cout << "READY " << ctx << " dual" << std::endl;
+    unsigned turn = 0;
+    for (;;) {
+        for (auto& s : slots) if (s && s->done) s.reset();
+        while ((!slots[0] && !slots[1]) || requests.available()) {
+            string line;
+            if (!requests.next(line)) return;
+            std::istringstream read(line);
+            string cmd, field, extra;
+            unsigned id;
+            if (!(read>>cmd>>id) || id>1) { std::cout << "ERR slot" << std::endl; continue; }
+            if (cmd=="CMP" && !slots[0] && !slots[1] && !(read>>extra)) {
+                model.compareBanks();
+                continue;
+            }
+            if (cmd=="TRACE" && !slots[0] && !slots[1] && !(read>>extra)) {
+                model.capture(id);
+                std::cout << "TRACE " << id << std::endl;
+                continue;
+            }
+            if (cmd=="STOP" && !(read>>extra)) {
+                if (slots[id]) { slots[id]->finish("cancel"); slots[id].reset(); }
+                continue;
+            }
+            if (cmd!="GEN" || slots[id]) { std::cout << "ERR " << id << " busy or invalid" << std::endl; continue; }
+            auto s = std::make_unique<Decoder::Stream>();
+            s->id = id;
+            bool ok = bool(read>>s->count) && s->count && s->count<=unsigned(ctx);
+            while (ok && read>>field) {
+                auto eq = field.find('=');
+                if (eq==string::npos) break;
+                std::string_view key(field.data(),eq), value(field.data()+eq+1,field.size()-eq-1);
+                if (key=="spec") { ok = value=="0" || value=="1"; s->draftEnabled = value=="1"; }
+                else ok = !key.starts_with("think_") && s->sampler.option(key,value);
+            }
+            if (ok && read && !(read>>extra)) s->prompt = parseIds(field);
+            if (s->prompt.empty() || s->prompt.size()+s->count>size_t(ctx) || !s->sampler.start(vocab,true)) {
+                std::cout << "ERR " << id << " options or context" << std::endl;
+                continue;
+            }
+            slots[id] = std::move(s);
+        }
+        auto a = slots[0].get(), b = slots[1].get();
+        if (!a || !b) {
+            auto& only = *(a ? a : b);
+            if (only.token<0) model.fill(only,batch);
+            else model.alone(only,floor);
+        } else if (a->token>=0 && b->token>=0) model.together(*a,*b,floor);
+        else if (a->token<0 && b->token<0) {
+            auto& current = *slots[turn++%2];
+            model.fill(current,512);
+            // Give the peer a chance to finish prefill before spending a
+            // full solo draft window on a possibly very short answer.
+            if (current.token>=0) turn = 0;
+        } else {
+            auto& ready = *(a->token>=0 ? a : b);
+            auto& waiting = *(a->token<0 ? a : b);
+            if (!waiting.started) turn = 0;
+            if (turn++%2) model.alone(ready,floor);
+            else model.fill(waiting,64);
+        }
     }
 }
 
@@ -1226,7 +1656,7 @@ int main(int argc, char** argv) try {
     std::string pack;
     std::ofstream dump;
     int ctx = 524288;
-    bool dfly = false, frontend = false, images = false;
+    bool dfly = false, frontend = false, images = false, dual = false;
     std::string rgb, size, output;
     std::string b6Pack;
     int depth = -1;
@@ -1247,6 +1677,7 @@ int main(int argc, char** argv) try {
         else if (a == "--draft-floor" && i + 1 < argc) floor.token = std::stof(argv[++i]);
         else if (a == "--prefix-floor" && i + 1 < argc) floor.prefix = std::stof(argv[++i]);
         else if (a == "--frontend") frontend = true;
+        else if (a == "--dual") dual = true;
         else if (a == "--vision") images = true;
         else if (a == "--encode-image" && i + 1 < argc) rgb = argv[++i];
         else if (a == "--size" && i + 1 < argc) size = argv[++i];
@@ -1270,8 +1701,11 @@ int main(int argc, char** argv) try {
         native::Vision(gpu, pack).dump(rgb, size, output);
         return 0;
     }
-    native::Decoder model(modules, pack, ctx, dfly || b6, b6Pack, depth, images);
-    native::serve(model, ctx, dump, dfly || b6, b6, depth, floor, frontend);
+    native::require(!dual || (b6 && !images && !frontend && !dump.is_open() && ctx <= 262144 && depth == 5),
+                    "--dual requires B6 depth 5, native text protocol and <=262144 tokens per slot");
+    native::Decoder model(modules, pack, ctx, dfly || b6, b6Pack, depth, images, dual);
+    if (dual) native::serveDual(model, ctx, floor);
+    else native::serve(model, ctx, dump, dfly || b6, b6, depth, floor, frontend);
 } catch (const std::exception& e) {
     std::cerr << "hy4: " << e.what() << '\n';
     return 1;

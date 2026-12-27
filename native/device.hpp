@@ -1,3 +1,4 @@
+#include <cstdlib>
 #pragma once
 #include <algorithm>
 #include <array>
@@ -55,6 +56,7 @@ struct Device {
         for (auto unit : {"dense", "experts", "engram", "indexer", "mla", "mix", "select", "batch", "dfly", "b6_moe", "b6_prefix"})
             load(unit);
         load("sample");
+        if (const char* v2 = std::getenv("HY4_NATIVE_PREFILL_V2"); v2 && string(v2) != "0") load("prefill_v2");
         if (vision) for (auto unit : {"vision_mm", "vision_attn", "vision_ops"}) load(unit);
     }
     Device(const Device&) = delete;
@@ -207,8 +209,10 @@ struct Weights {
         std::ifstream mem("/proc/meminfo");
         string key, unit; size_t kb = 0;
         while (mem >> key >> kb >> unit && key != "MemAvailable:") {}
-        require(free > budget && key == "MemAvailable:" && kb * 1024 > budget + (16ull << 30),
-                "insufficient GPU memory or 16 GiB system reserve");
+        size_t reserveGiB = 16;
+        if (const char* e = std::getenv("HY4_SYS_RESERVE_GIB")) reserveGiB = size_t(std::stoul(e));
+        require(free > budget && key == "MemAvailable:" && kb * 1024 > budget + (reserveGiB << 30),
+                "insufficient GPU memory or system reserve");
         std::ifstream data(file, std::ios::binary);
         constexpr size_t block = 16 << 20;
         std::vector<char> staging(block), packed(block);
@@ -346,7 +350,7 @@ struct Weights {
     }
 };
 
-enum class Size { Fixed, Chunks, Pools };
+enum class Size { Fixed, Chunks, Pools, Pools64 };
 struct Dispatch {
     hipFunction_t fn;
     unsigned x, y, threads;
@@ -355,12 +359,14 @@ struct Dispatch {
     string name;
     unsigned slot = 0, rows = 1;
     unsigned projectionK = 0, projectionN = 0, projectionHeads = 1;
-    void launch(hipStream_t stream, unsigned pos) {
-        pos += slot;
+    void launch(hipStream_t stream, unsigned pos, bool absolute = false) {
+        if (!absolute) pos += slot;
         unsigned gx = x, gy = y, gz = rows;
         if (extent == Size::Chunks) gx = std::min(x, (pos + rows + 31) / 32);
         // Pool tiles are the slow axis: every row scores a tile while it is cached.
         if (extent == Size::Pools) gx = rows, gy = ((pos + rows - 1) / 4 + 31) / 32, gz = 1;
+        // 2-tile score kernel consumes 64 pool groups per workgroup.
+        if (extent == Size::Pools64) gx = rows, gy = ((pos + rows - 1) / 4 + 63) / 64, gz = 1;
         Ptr params[10];
         for (int i = 0; i < 10; ++i) params[i] = &args[i];
         check(hipModuleLaunchKernel(fn, gx, gy, gz, threads, 1, 1, 0, stream, params, nullptr), name.c_str());

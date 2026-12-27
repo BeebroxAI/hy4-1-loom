@@ -209,6 +209,8 @@ def _qmv(k, n, heads, width, palette, wide):
     dense.end()
 
 
+import gen_direct2 as _q8u18
+
 if __name__ == '__main__':
     import qmatrix
     qmatrix.generate()
@@ -228,3 +230,7 @@ if __name__ == '__main__':
         for k, n in dense.HEADS:
             for h in (32, 64):
                 qmv(k, n, h, width=width)
+
+# Opt-in Q8 wave-owned direct variants (HY4_NATIVE_Q8_U18=1).
+for _k, _n in ((3072, 17984), (16384, 3072), (3072, 9792)):
+    print(_q8u18.emit(_k, _n, wm=1, wn=8, tm=32, ku=2, cluster=False, tag="u18"))

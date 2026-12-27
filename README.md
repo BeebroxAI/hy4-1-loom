@@ -41,9 +41,21 @@ Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-25.
 - On live production HTTP cold prefills (including the server), 10,243 tokens read in 18.9 s (541 tok/s) and 41,204 tokens in 83.2 s (496 tok/s, down from 97.4 s = 423 tok/s).
 - Decode is unchanged by the prefill optimizations: they only run on prompt tiles of 32 or more tokens.
 
+### Current kernels, 512K context (2026-12-27)
+
+| Prompt depth | Previous build | Current build | Speed-up |
+|---|---:|---:|---:|
+| First 64K tokens | 118.9 s | 115.3 s | +3.1% |
+| 256K to 384K | 328.1 s | 315.1 s | +4.1% |
+| Whole 523,281-token prompt | 1,218.4 s | **1,171.6 s** | **+4.0%** |
+
+- One full pass per build; the previous build repeated its first 64K within 0.7%.
+- The two builds gave bit-identical logits at 64 positions after the prompt, and both found 12 of 12 facts hidden in it.
+- The tables above were measured on older kernels and have not been repeated on this build.
+
 ## Prefill optimizations and output exactness
 
-`serve.sh` turns on two prefill attention optimizations by default:
+`serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
 
 - `HY4_NATIVE_SWA_WMMA=1`: WMMA matrix attention for the 64-wide sliding-window layers (about 1.7× faster kernel time there).
 - `HY4_NATIVE_SPARSE_FUSED=1`: one fused sparse MLA kernel per layer per tile (`batched_fs2_g4_d4_32`) instead of separate partial and combine passes, keeping partials out of main memory.
@@ -53,11 +65,21 @@ Both change floating-point summation order slightly. They are **100% repeatable*
 | Prefill setting | Text identical to baseline | Reasoning identical to baseline |
 |---|---|---|
 | Fused sparse MLA only (`HY4_NATIVE_SPARSE_FUSED=1`) | 7 of 11 prompts | 7 of 11 prompts |
-| Both enabled (default in `serve.sh`) | 5 of 11 prompts | 7 of 11 prompts |
+| Both enabled | 5 of 11 prompts | 7 of 11 prompts |
 
 Tested on 11 prompts from 40 to 41,204 tokens. Where text differed, it was a synonym on a near-tie (such as `statements` vs `sentences`): code and maths answers matched token for token (128/128 tokens each) and nothing looped.
 
-To restore exact baseline rounding and baseline prefill speeds, set both variables to `0` before starting (for example `HY4_NATIVE_SWA_WMMA=0 HY4_NATIVE_SPARSE_FUSED=0 ./serve.sh`, or `Environment=` in a systemd drop-in). Both flags only touch prompt tiles (`width >= 32`); the decode and drafting kernels are unchanged.
+Added since then:
+
+| Variable | What it does |
+|---|---|
+| `HY4_NATIVE_EXPERT_JOB=512`, `HY4_NATIVE_Q5_SUMS=1` | Larger expert jobs, and reused activation sums for the 5-bit experts |
+| `HY4_NATIVE_Q8_U18=1` | Faster large 8-bit projections |
+| `HY4_NATIVE_IX_T2=1` | Sparse-attention index scoring that shares each query read |
+| `HY4_NATIVE_SPARSE_WMMA=1`, `HY4_NATIVE_SWA_SP=1` | Matrix-unit sparse attention, and sliding-window attention with prepared queries |
+| `HY4_NATIVE_PREFILL_V2=1` | Three more kernels, bit-identical to the ones they replace |
+
+Any variable can be set to `0` before starting (for example `HY4_NATIVE_PREFILL_V2=0 ./serve.sh`, or `Environment=` in a systemd drop-in). They only touch prompt tiles; the decode and drafting kernels are unchanged.
 
 ## Quality
 
@@ -76,12 +98,12 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 ./serve.sh                 # OpenAI-compatible API on http://127.0.0.1:8733
 ```
 
-The engine keeps 16 GB of memory free and refuses to start if the model would not fit.
+`serve.sh` asks the engine to keep 10 GiB of memory free (`HY4_SYS_RESERVE_GIB`); it refuses to start if the model would not fit.
 
 ## Limits
 
 - Tested on `gfx1151` only. One request runs at a time; others wait.
-- The setup here is text only, with a 131,072-token context.
+- The setup here is text only, with a 524,288-token context. It uses about 97 GiB of GPU memory.
 
 ## Credits
 
