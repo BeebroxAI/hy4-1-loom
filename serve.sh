@@ -8,6 +8,7 @@ for flag in SWA_WMMA SPARSE_FUSED Q5_SUMS Q8_U18 IX_T2 SPARSE_WMMA SWA_SP PREFIL
     export "$name=${!name:-1}"
 done
 export HY4_NATIVE_EXPERT_JOB="${HY4_NATIVE_EXPERT_JOB:-512}"
+export HY4_NATIVE_IX_SCREEN="${HY4_NATIVE_IX_SCREEN:-65536}"
 # Memory kept free for the system. The 512K context does not fit with the built-in 16 GiB.
 export HY4_SYS_RESERVE_GIB="${HY4_SYS_RESERVE_GIB:-10}"
 cd build/project-maya

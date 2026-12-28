@@ -148,6 +148,18 @@ Full 512K context, repeated with these kernels (one pass per build):
 - All 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
 - A prompt that exactly fills the context is accepted; one token more is rejected.
 
+### Screened sparse index (2026-12-28)
+
+| Reading a 262K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 420.9 s and 421.8 s | 622.9 and 621.6 |
+| New kernels | **402.6 s (+4.5%)** | **651.1** |
+
+- Matrix units score every index entry approximately; entries that could still reach the top 511 are then scored exactly. The selected entries are bit-identical.
+- It starts at position 65,536, because it is slower at shallow depth. The gain grows from there, to +7.6% in the last 22K tokens of this prompt.
+- Logits were bit-identical at every compared position, and all generated text was the same.
+- It uses about 1.1 GiB more memory at 512K. `hy4` and `indexer.hsaco` must come from the same build.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
@@ -173,6 +185,7 @@ Added since then:
 | `HY4_NATIVE_IX_T2=1` | Sparse-attention index scoring that shares each query read |
 | `HY4_NATIVE_SPARSE_WMMA=1`, `HY4_NATIVE_SWA_SP=1` | Matrix-unit sparse attention, and sliding-window attention with prepared queries |
 | `HY4_NATIVE_PREFILL_V2=1` | Three more kernels, bit-identical to the ones they replace |
+| `HY4_NATIVE_IX_SCREEN=65536` | Screens the sparse index from this prompt position; `0` turns it off, needs `HY4_NATIVE_IX_T2=1` |
 
 Any variable can be set to `0` before starting (for example `HY4_NATIVE_PREFILL_V2=0 ./serve.sh`, or `Environment=` in a systemd drop-in). They only touch prompt tiles; the decode and drafting kernels are unchanged.
 
