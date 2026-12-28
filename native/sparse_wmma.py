@@ -124,8 +124,13 @@ def emit(name, depth, qlds):
     %ks0 = index.assume %ks0i [range(%ks0i, 0, 1048575)] : index
     %ks1 = index.assume %ks1i [range(%ks1i, 0, 1048575)] : index''')
     c0, c1, f0, f1 = '%qinit', '%qinit', '%qinit', '%qinit'
+    # Issue four K16 steps' loads before their products: fewer stalls at long
+    # contexts, where key rows come from memory. Six steps spill registers.
+    ahead, products = 4, []
     for kk in range(36):
         koff = 16 * kk
+        if kk and kk % ahead == 0:
+            w('    scf.schedule.fence')
         if qlds:
             w(f'    %lh_{kk} = vector.load %qhiv[%sub, {K(koff)}] : view<16x584xf16> -> vector<16xf16>')
             w(f'    %ll_{kk} = vector.load %qliv[%sub, {K(koff)}] : view<16x584xf16> -> vector<16xf16>')
@@ -150,12 +155,17 @@ def emit(name, depth, qlds):
     %w0_{kk} = vector.load %cachev[%ks0, {K(koff)}] : view<{CAP}x576xf16> -> vector<16xf16>
     %w1_{kk} = vector.load %cachev[%ks1, {K(koff)}] : view<{CAP}x576xf16> -> vector<16xf16>
     %r0_{kk} = vector.fragment<rhs> %w0_{kk} shape [{K(16)}, {K(16)}] : vector<16xf16>
-    %r1_{kk} = vector.fragment<rhs> %w1_{kk} shape [{K(16)}, {K(16)}] : vector<16xf16>
-    %nc0_{kk} = vector.mma %lhs_{kk}, %r0_{kk}, {c0} : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %r1_{kk} = vector.fragment<rhs> %w1_{kk} shape [{K(16)}, {K(16)}] : vector<16xf16>''')
+        products.append(f'''    %nc0_{kk} = vector.mma %lhs_{kk}, %r0_{kk}, {c0} : vector<16xf16>, vector<16xf16>, vector<8xf32>
     %nc1_{kk} = vector.mma %lhs_{kk}, %r1_{kk}, {c1} : vector<16xf16>, vector<16xf16>, vector<8xf32>
     %nf0_{kk} = vector.mma %res_{kk}, %r0_{kk}, {f0} : vector<16xf16>, vector<16xf16>, vector<8xf32>
     %nf1_{kk} = vector.mma %res_{kk}, %r1_{kk}, {f1} : vector<16xf16>, vector<16xf16>, vector<8xf32>''')
         c0, c1, f0, f1 = f'%nc0_{kk}', f'%nc1_{kk}', f'%nf0_{kk}', f'%nf1_{kk}'
+        if kk % ahead == ahead - 1:
+            w('    scf.schedule.fence')
+            for product in products:
+                w(product)
+            products.clear()
     w(f'''    %dot0 = vector.addf {c0}, {f0} : vector<8xf32>
     %dot1 = vector.addf {c1}, {f1} : vector<8xf32>''')
     for i in range(8):
