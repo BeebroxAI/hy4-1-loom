@@ -2,8 +2,8 @@
 # OpenAI-compatible API on http://127.0.0.1:8733 (Project Maya's server in front of the native engine).
 set -euo pipefail
 cd "$(dirname "$0")"; ROOT=$PWD
-# Prefill kernels, as in production. Any of them can be set to 0 before starting.
-for flag in SWA_WMMA SPARSE_FUSED Q5_SUMS Q8_U18 IX_T2 SPARSE_WMMA SWA_SP PREFILL_V2; do
+# Kernels used in production. Any of them can be set to 0 before starting.
+for flag in SWA_WMMA SPARSE_FUSED Q5_SUMS Q8_U18 IX_T2 SPARSE_WMMA SWA_SP PREFILL_V2 DRAFT_VOCAB; do
     name=HY4_NATIVE_$flag
     export "$name=${!name:-1}"
 done

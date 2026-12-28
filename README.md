@@ -53,6 +53,20 @@ Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-25.
 - The two builds gave bit-identical logits at 64 positions after the prompt, and both found 12 of 12 facts hidden in it.
 - The tables above were measured on older kernels and have not been repeated on this build.
 
+### Short vocabulary head for drafting (2026-12-28)
+
+The drafter reads 49,152 vocabulary rows instead of all 120,832: frequent tokens (`native/draft_vocab.txt`) plus recent
+tokens of the conversation. Checking still uses the full head, so a missing token can only cost speed.
+
+| Decode, 37 prompts of 192 tokens each | tok/s |
+|---|---:|
+| Full head, before and after | 37.00 and 36.95 |
+| Short head | **38.46 (+4.0%)** |
+
+- All 37 outputs were identical, at temperature 0 and with seeded sampling at 0.9.
+- The gain ranged from +2.9% (60K-token code context) to +4.8% (short chat).
+- Set `HY4_NATIVE_DRAFT_VOCAB=0` to use the full head.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:

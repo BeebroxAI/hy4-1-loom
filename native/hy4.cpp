@@ -122,7 +122,71 @@ class Decoder {
         size_t written = 0;
         unsigned anchor = 0;
         Ptr feature{};
+        size_t listed = 0; // history rows whose tokens the draft head has seen
     } sessions[2];
+    // The drafter can read a short vocabulary head: frequent tokens plus the
+    // latest unlisted ones of the context. Verification always reads all rows.
+    struct DraftVocab {
+        static constexpr int rows = 49152, recent = 4096;
+        static constexpr size_t codes = 3072, scales = 128, table = 2048;
+        Ptr weight{}, device{};
+        int* list{};
+        std::vector<int> slot; // token to listed row, or -1
+        int next = rows-recent;
+        ~DraftVocab() { if (list) release(hipHostFree(list)); }
+    } shortHead;
+    void loadDraftVocab(const fs::path& file) {
+        auto& s = shortHead;
+        const auto& t = weights.get("output.weight");
+        require(t.palette && t.k == int(s.codes) && t.n == vocab, "draft vocabulary needs a palette head");
+        check(hipHostMalloc(reinterpret_cast<Ptr*>(&s.list), (s.rows+1)*sizeof(int),
+                            hipHostMallocMapped | hipHostMallocCoherent), "draft vocabulary");
+        check(hipHostGetDevicePointer(&s.device, s.list, 0), "draft vocabulary address");
+        s.slot.assign(vocab, -1);
+        const size_t row = s.codes+s.scales;
+        std::vector<char> all(vocab*row+s.table), some(s.rows*row+s.table);
+        check(hipMemcpy(all.data(), t.data, all.size(), hipMemcpyDeviceToHost), "read vocabulary head");
+        std::ifstream in(file);
+        for (int i = 0; i < s.rows; ++i) {
+            int id;
+            require(in >> id && id >= 0 && id < vocab && s.slot[id] < 0, "invalid draft vocabulary: " + file.string());
+            s.list[i] = id;
+            s.slot[id] = i;
+            std::memcpy(some.data()+i*s.codes, all.data()+id*s.codes, s.codes);
+            std::memcpy(some.data()+s.rows*s.codes+i*s.scales, all.data()+vocab*s.codes+id*s.scales, s.scales);
+        }
+        s.list[s.rows] = -1;
+        std::memcpy(some.data()+s.rows*row, all.data()+vocab*row, s.table);
+        s.weight = gpu.alloc(some.size());
+        check(hipMemcpy(s.weight, some.data(), some.size(), hipMemcpyHostToDevice), "write draft head");
+    }
+    // Called with the stream idle, so the mapped list has no reader. Newest
+    // tokens first: a huge prompt cannot need more than the recent rows.
+    void listContext(int token) {
+        auto& s = shortHead;
+        auto& seen = sessions[active].listed;
+        std::vector<int> fresh;
+        auto want = [&](int t) {
+            if (s.slot[t] >= 0 || fresh.size() == size_t(s.recent)) return;
+            s.slot[t] = s.rows;
+            fresh.push_back(t);
+        };
+        want(token);
+        for (size_t i = history.size(); i > seen; --i) want(history[i-1]);
+        seen = history.size();
+        auto* from = static_cast<char*>(weights.get("output.weight").data);
+        auto* to = static_cast<char*>(s.weight);
+        for (int t : fresh) {
+            const size_t at = s.next;
+            s.next = s.next+1 == s.rows ? s.rows-s.recent : s.next+1;
+            s.slot[s.list[at]] = -1;
+            s.list[at] = t;
+            s.slot[t] = int(at);
+            check(hipMemcpyAsync(to+at*s.codes, from+t*s.codes, s.codes, hipMemcpyDeviceToDevice, gpu.stream), "list codes");
+            check(hipMemcpyAsync(to+s.rows*s.codes+at*s.scales, from+vocab*s.codes+t*s.scales, s.scales,
+                                 hipMemcpyDeviceToDevice, gpu.stream), "list scales");
+        }
+    }
     std::map<Ptr,Ptr> secondBank;
     std::map<std::array<unsigned,4>,Plan> jointPlans;
     std::ofstream trace;
@@ -901,10 +965,17 @@ class Decoder {
             op("df_add", 12, 256, {delta, residual});
             op("pack_3072", 24, 128, {delta, q, d});
             prefix.clear();
-            mv("output", 3072, vocab, logits);
-            op("head_tiles", 236, 512, {logits, best, indices});
-            op("head_pick", 1, 256, {best, indices, row(result,s)});
-            op("df_conf", 1, 512, {logits, row(result,s), static_cast<char*>(row(input,s))+offsetof(Input,probability)});
+            Ptr probability = static_cast<char*>(row(input,s))+offsetof(Input,probability);
+            if (shortHead.weight) {
+                op("pal_qmv_3072_" + to_string(shortHead.rows), shortHead.rows, 32, {shortHead.weight, q, d, logits});
+                op("short_tiles", shortHead.rows/512, 512, {logits, best, indices});
+                op("short_pick", 1, 512, {best, indices, shortHead.device, logits, row(result,s), probability});
+            } else {
+                mv("output", 3072, vocab, logits);
+                op("head_tiles", 236, 512, {logits, best, indices});
+                op("head_pick", 1, 256, {best, indices, row(result,s)});
+                op("df_conf", 1, 512, {logits, row(result,s), probability});
+            }
             program.end[s] = plan->ops.size();
         }
     }
@@ -941,6 +1012,7 @@ public:
         if (dfly) {
             if (b6) loadB6(weights, gpu, b6Pack);
             else loadDraft(weights, gpu, pack);
+            if (envSize("HY4_NATIVE_DRAFT_VOCAB")) loadDraftVocab(modules/"draft_vocab.txt");
             Ptr lists = gpu.alloc((indexedLimit+maxDraft+2) * sizeof(int));
             Ptr block = b6 ? gpu.alloc((maxDraft+1)*576*2) : nullptr;
             for (unsigned id = 0; id < (dual ? 2u : 1u); ++id) {
@@ -1101,6 +1173,7 @@ public:
         }
         if (!reused) written = 0;
         history.resize(reused);
+        sessions[active].listed = std::min(sessions[active].listed, reused);
         const auto fullPrompt = prompt;
         prompt = prompt.subspan(reused);
         imageStart = images ? images->first() : SIZE_MAX;
@@ -1168,6 +1241,7 @@ public:
     struct Confidence { float token, prefix; };
     int propose(int token, int limit, Confidence floor, int* out) {
         ++draftCalls;
+        if (shortHead.weight) listContext(token);
         auto& program = draft[active][limit-1];
         auto* host = staging.host;
         host->start = history.size();
@@ -1283,6 +1357,7 @@ public:
             if (written>ringRows && written-ringRows+windowRows>s.cached) s.cached = 0;
             if (!s.cached) written = 0;
             history.resize(s.cached);
+            sessions[active].listed = std::min(sessions[active].listed, size_t(s.cached));
             s.started = true;
         }
         auto rest = std::span(s.prompt).subspan(history.size());

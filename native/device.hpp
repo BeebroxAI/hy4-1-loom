@@ -57,6 +57,7 @@ struct Device {
             load(unit);
         load("sample");
         if (const char* v2 = std::getenv("HY4_NATIVE_PREFILL_V2"); v2 && string(v2) != "0") load("prefill_v2");
+        if (const char* head = std::getenv("HY4_NATIVE_DRAFT_VOCAB"); head && string(head) != "0") load("draft_head");
         if (vision) for (auto unit : {"vision_mm", "vision_attn", "vision_ops"}) load(unit);
     }
     Device(const Device&) = delete;
