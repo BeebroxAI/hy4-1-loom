@@ -113,9 +113,11 @@ int main(int argc, char** argv) try {
         weights.resize(32); upload(freq,weights);
 
         constexpr int ringSize = 1152*3*2*128, poolSize = (4608+limit)/4*128;
-        auto* ring = static_cast<float*>(d.alloc((ringSize+poolSize)*4));
-        Ptr pooled = ring+ringSize;
-        std::vector<float> seed(ringSize+poolSize);
+        // The ring, then the pool, its contiguous FP32 copy and its FP16 copy.
+        constexpr int allPools = poolSize*2+poolSize/2;
+        auto* ring = static_cast<float*>(d.alloc((ringSize+allPools)*4));
+        Ptr pooled = ring+ringSize, flat = ring+ringSize+poolSize, half = ring+ringSize+poolSize*2;
+        std::vector<float> seed(ringSize+allPools);
         for (size_t j=0; j<seed.size(); ++j) seed[j] = (int(j*31%199)-99)/73.f;
         std::vector<int> positions(limit*packet), ref(limit*2049), got(ref.size());
         std::vector<unsigned> refPool(seed.size()), gotPool(seed.size());
@@ -140,13 +142,19 @@ int main(int argc, char** argv) try {
                 for (bool wide : {false,true}) {
                     upload(ring,seed);
                     if (wide) launch("hy4_ix_pool_"+to_string(n),n/4+1,128,
-                                     {states,val,gate,ape,norm,freq,ring,pooled});
+                                     {states,val,gate,ape,norm,freq,ring,pooled,half,flat});
                     else for (int i=0; i<n; ++i)
                         launch("hy4_ix_pool",1,128,{states+i*packet,val+i*stride,gate+i*stride,
-                                                    ape,norm,freq,ring,pooled});
+                                                    ape,norm,freq,ring,pooled,half,flat});
                     download(ring,wide ? gotPool : refPool);
                 }
                 require(gotPool==refPool, "wide pool mismatch: "+to_string(n)+" at "+to_string(start));
+                const auto* v = reinterpret_cast<const float*>(gotPool.data())+ringSize;
+                const auto* h = reinterpret_cast<const _Float16*>(v+poolSize*2);
+                for (int g=start/4; g<(start+n)/4; ++g) for (int c=0; c<128; ++c) {
+                    const float x = v[g/32*4096+c/4*128+g%32*4+c%4];
+                    require(v[poolSize+g*128+c]==x && h[g*128+c]==_Float16(x), "pool copy mismatch: "+to_string(g));
+                }
             }
         }
         // Multi-row scores share one pass over the pool. Cover verification
@@ -228,6 +236,30 @@ int main(int argc, char** argv) try {
                           {states,val,val+2048,deep,scoreTile},"score",0,unsigned(tile)};
             four.launch(d.stream,first);
             same("four-tile");
+            {
+                // Screening must pick the same keys as scoring every group.
+                // These groups are not normalised, so norm bounds their length.
+                auto* fullKeys = static_cast<int*>(d.alloc(tile*2049*4));
+                auto* shortKeys = static_cast<int*>(d.alloc(tile*2049*4));
+                Ptr deepFlat = d.alloc(deepKeys.size()*4), deepHalf = d.alloc(deepKeys.size()*2), bound = d.alloc(128*4);
+                std::vector<float> f(deepKeys.size()), top(128,100/73.f);
+                std::vector<_Float16> h(deepKeys.size());
+                for (int g=0; g<pools*32; ++g) for (int c=0; c<128; ++c)
+                    h[size_t(g)*128+c] = _Float16(f[size_t(g)*128+c] = deepKeys[size_t(g/32)*4096+c/4*128+g%32*4+c%4]);
+                upload(deepFlat,f); upload(deepHalf,h); upload(bound,top);
+                std::vector<int> want(tile*2049), have(want.size());
+                for (Ptr p : {fullKeys,shortKeys}) check(hipMemsetAsync(p,0xff,want.size()*4,d.stream),"poison picks");
+                launch("hy4_ix_select_wide",1,512,{states,scoreTile,fullKeys},1,tile);
+                Dispatch screen{d.resolve("hy4_ix_screen"),2,1,256,Size::Pools2048,
+                                {states,val,val+2048,deepHalf,scoreTile},"screen",0,unsigned(tile)};
+                screen.launch(d.stream,first);
+                launch("hy4_ix_refine",1,512,{states,val,val+2048,deepFlat,scoreTile,bound},1,tile);
+                launch("hy4_ix_select_c",1,512,{states,scoreTile,shortKeys},1,tile);
+                download(fullKeys,want); download(shortKeys,have);
+                require(want==have,"screened picks differ");
+                std::cout << "Screened index picks ok" << std::endl;
+                four.launch(d.stream,first);
+            }
             if (rowByRow) { previous(); same("control"); }
             auto time = [&](auto&& run) {
                 d.finish();

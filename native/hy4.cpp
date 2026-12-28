@@ -19,7 +19,7 @@ inline size_t envSize(const char* name) {
 }constexpr int vocab = 120832;
 constexpr unsigned indexedLimit = 2048;
 constexpr int denseDepth = 3, maxDraft = 5, eos = 120025;
-struct Layer { Ptr cache{}, ring{}, pooled{}, picks{}; };
+struct Layer { Ptr cache{}, ring{}, pooled{}, picks{}, half{}, flat{}; };
 constexpr int batch = Engram::batch;
 static_assert(batch == 4096); // One complete SWA rewind span, excluding the live window.
 constexpr unsigned attentionRows = 16;
@@ -230,6 +230,11 @@ class Decoder {
     const bool q8U18 = std::getenv("HY4_NATIVE_Q8_U18") && std::string_view(std::getenv("HY4_NATIVE_Q8_U18")) == "1";
     const bool sparseFused = std::getenv("HY4_NATIVE_SPARSE_FUSED") && std::string(std::getenv("HY4_NATIVE_SPARSE_FUSED")) != "0";
     const bool ixTiles = std::getenv("HY4_NATIVE_IX_T2") && std::string_view(std::getenv("HY4_NATIVE_IX_T2")) == "1";
+    // Prompt position from which full passes screen the index first; 0 = never.
+    const unsigned screenFrom = [this] {
+        const size_t at = envSize("HY4_NATIVE_IX_SCREEN");
+        return unsigned(at && capacity <= 524288 ? std::max<size_t>(at, 8192) : 0);
+    }();
     const bool sparseWmma = std::getenv("HY4_NATIVE_SPARSE_WMMA") && std::string_view(std::getenv("HY4_NATIVE_SPARSE_WMMA")) == "1";
     // Bit-exact prefill kernels, one bit per session bank so a single
     // process can compare both plans on the same weights.
@@ -379,12 +384,14 @@ class Decoder {
         op("ix_pair", 64, 128, {ixK, f("indexer.k_norm", 128), f("indexer_compressor_value", 128 * 128),
                                f("indexer_compressor_gate", 128 * 128), ixVal, ixGate});
         op("hy4_ix_pool", 1, 128, {input, ixVal, ixGate, f("indexer_compressor_ape", 512),
-            f("indexer_compressor_norm", 128), sinksFreq, l.ring, l.pooled});
+            f("indexer_compressor_norm", 128), sinksFreq, l.ring, l.pooled, l.half, l.flat});
         if (!select) return;
         linear("indexer.attn_q_b", 1024, 2048, qr, ixQ);
         linear("indexer.proj", 3072, 16, act, ixProj);
         op("hy4_ix_rope", 4, 128, {input, ixQ, sinksFreq});
-        op("hy4_ix_score", 1, 32, {input, ixQ, ixProj, l.pooled, scores}, 1, Size::Pools);
+        // The last three are for the screened version of full prompt passes.
+        op("hy4_ix_score", 1, 32, {input, ixQ, ixProj, l.pooled, scores, l.half, l.flat,
+            f("indexer_compressor_norm", 128)}, 1, Size::Pools);
         op("hy4_ix_select", 1, 512, {input, scores, l.picks});
     }
     void attention(Layer& l, int h, bool select, bool fused, bool tiled) {
@@ -506,6 +513,9 @@ class Decoder {
                     if (envSize("HY4_POOL_SKEW_MB")) gpu.alloc(envSize("HY4_POOL_SKEW_MB") << 20);
                     l.pooled = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float) +
                                          (envSize("HY4_POOL_PAD_KB") << 10));
+                    // The same pool with each entry contiguous, in FP16 and FP32.
+                    l.half = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * 2);
+                    l.flat = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float));
                 }
             }
             if (hasEngram(i)) {
@@ -559,6 +569,16 @@ class Decoder {
                         if (auto it = strides.find(arg); it != strides.end())
                             arg = static_cast<char*>(arg) + slot * it->second;
                     }
+                    if (screenFrom) {
+                        // Deep contexts: approximate scores for all pools, then
+                        // exact ones for every pool that can make the cut.
+                        const auto a = cmd.args;
+                        dest.ops.push_back({gpu.resolve("hy4_ix_screen"), 2, 1, 256, Size::Pools2048,
+                                            {a[0],a[1],a[2],a[5],a[4]}, "hy4_ix_screen", slot, rows, screenFrom});
+                        dest.ops.push_back({gpu.resolve("hy4_ix_refine"), 1, 1, 512, Size::Fixed,
+                                            {a[0],a[1],a[2],a[6],a[4],a[7]}, "hy4_ix_refine", slot, rows, screenFrom});
+                        cmd.until = screenFrom;
+                    }
                     dest.ops.push_back(std::move(cmd));
                     continue;
                 }
@@ -574,11 +594,20 @@ class Decoder {
                     cmd.fn = gpu.resolve(cmd.name);
                     cmd.rows = rows;
                 }
+                const bool screened = screenFrom && ixTiles && !verify && rows == attentionRows && cmd.name.starts_with("hy4_ix_select");
                 cmd.slot = slot;
                 for (auto& arg : cmd.args) {
                     if (arg == logits) { arg = row(logits, slot); continue; }
                     if (auto it = strides.find(arg); it != strides.end())
                         arg = static_cast<char*>(arg) + slot * it->second;
+                }
+                if (screened) {
+                    Dispatch list = cmd;
+                    list.name = "hy4_ix_select_c";
+                    list.fn = gpu.resolve(list.name);
+                    list.from = screenFrom;
+                    cmd.until = screenFrom;
+                    dest.ops.push_back(std::move(list));
                 }
                 dest.ops.push_back(std::move(cmd));
             }
@@ -1010,7 +1039,11 @@ public:
             auto& a = banks[0][i]; auto& b = banks[1][i];
             secondBank.emplace(a.cache,b.cache);
             if (a.ring) secondBank.emplace(a.ring,b.ring);
-            if (a.pooled) secondBank.emplace(a.pooled,b.pooled);
+            if (a.pooled) {
+                secondBank.emplace(a.pooled,b.pooled);
+                secondBank.emplace(a.half,b.half);
+                secondBank.emplace(a.flat,b.flat);
+            }
             if (a.picks != keys) secondBank.emplace(a.picks,b.picks);
         }
         activate(0);

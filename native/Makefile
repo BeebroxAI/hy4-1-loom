@@ -28,8 +28,8 @@ $(OUT)/draft_vocab.txt: draft_vocab.txt | $(OUT)
 	cp $< $@
 
 # Modules assembled from several generators. The order fixes the module hash.
-$(OUT)/indexer.loom: indexer.py index_tiles.py | $(OUT)
-	(python3 indexer.py && python3 index_tiles.py) > $@
+$(OUT)/indexer.loom: indexer.py index_tiles.py index_screen.py ix_select.py | $(OUT)
+	(python3 indexer.py && python3 index_tiles.py && python3 index_screen.py) > $@
 $(OUT)/mla.loom: mla.py sparse_wmma.py swa_sp.py | $(OUT)
 	(python3 mla.py && python3 sparse_wmma.py && python3 swa_sp.py) > $@
 $(OUT)/prefill_v2.loom: ix_blocked.py ix_select.py swa_packed.py dense.py | $(OUT)

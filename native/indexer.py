@@ -3,6 +3,9 @@
 from dense import PREFILL_ROWS, WIDE_ROWS
 
 POOL = '8192x32x32x4xf32'  # tile, dimension quartet, group in tile, component
+# Two more copies of the pool for index_screen.py, one pool after the other.
+HALF_POOL = '8192x32x128xf16'
+FLAT_POOL = '8192x32x128xf32'
 Q = '16x32x4xf32'
 SCORE = '262144xi32'       # IEEE float bits mapped to unsigned sort keys
 KEYS = '2049xi32'          # count, then 511 groups of four and the causal tail
@@ -166,7 +169,8 @@ def pool(width=1):
         if width not in constants:
             constants.append(width)
     begin(f'pool_{width}' if wide else 'pool', width // 4 + 1, 128, constants, val=shape, gate=shape,
-          ape='4x128xf32', norm='128xf32', freq='32xf32', ring='1152x3x2x128xf32', pooled=POOL)
+          ape='4x128xf32', norm='128xf32', freq='32xf32', ring='1152x3x2x128xf32', pooled=POOL,
+          half=HALF_POOL, flat=FLAT_POOL)
     if wide:
         wide_quartet(width, shape)
     else:
@@ -219,6 +223,9 @@ def pool(width=1):
     %quartet = index.div %t, %c4 : index
     %comp = index.rem %t, %c4 : index
     view.store %y, %pooled[%tile, %quartet, %lane, %comp] : f32, view<8192x32x32x4xf32>
+    %yh = scalar.fptrunc %y : f32 to f16
+    view.store %yh, %half[%tile, %lane, %t] : f16, view<8192x32x128xf16>
+    view.store %y, %flat[%tile, %lane, %t] : f32, view<8192x32x128xf32>
   }''')
     end()
 
