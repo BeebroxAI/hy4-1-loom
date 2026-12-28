@@ -78,6 +78,17 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - In kernel tests on 4,096 tokens, the 5-bit expert layers took about 11% less time and the 4-bit layers about 5% less.
 - `hy4` and `experts.hsaco` must come from the same build: the 5-bit output kernel now uses 256 threads instead of 512.
 
+### Faster sparse-index scoring (2026-12-28)
+
+| Reading a 131K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 229.2 s and 230.1 s | 571.9 and 569.8 |
+| New kernels | **224.4 s (+2.1%)** | **584.1** |
+
+- The gain grows with depth: about zero in the first 20K tokens, +4.5% in the last 4,096.
+- Logits were bit-identical at every compared position, and generated text was the same.
+- `hy4` and `indexer.hsaco` must come from the same build.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
