@@ -248,59 +248,6 @@ def rope(wide=False):
     end()
 
 
-def score(wide=False):
-    # Pool keys are shared; each query sees only floor(position/4) of them.
-    # A launch scores all its rows tile by tile: a pool larger than the
-    # last-level cache is streamed once per pass, not once per query.
-    strides = {'state': 6464, 'q': 131072, 'proj': 131072, 'score': 262144*4} if wide else None
-    begin('score_wide' if wide else 'score', 8192, 32, [0, 1, 4, 32], strides=strides, row_major=True,
-          q=Q, proj='16xf32', pooled=POOL, score=SCORE)
-    # A wave scores 32 groups. A quartet load per lane is coalesced, and all
-    # lanes read the same query. Keep Maya's nested fmaf order within quartets.
-    hs = range(16)
-    out = ', '.join(f'%dot{h}' for h in hs)
-    init = ', '.join(f'%ax{h} = %zero : f32' for h in hs)
-    types = ', '.join('f32' for _ in hs)
-    print(f'''  %nv = index.div %p, %c4 : index
-  %base = index.mul %b, %c32 : index
-  %g = index.add %base, %t : index
-  %live = index.cmp ult, %g, %nv : index
-  scf.if %live {{
-    %zero = scalar.constant 0.0 : f32
-    %scale = scalar.constant 0.022097086533904076 : f32
-    {out} = scf.for %ii = [%c0 to %c32 step %c1]({init}) -> ({types}) {{
-      %i = index.assume %ii [range(%ii, 0, 31)] : index
-      %kv = vector.load %pooled[%b, %i, %t, 0] : view<{POOL}> -> vector<4xf32>''')
-    for j in range(4):
-        print(f'      %k{j} = vector.extract %kv[{j}] : vector<4xf32> -> f32')
-    for h in hs:
-        print(f'      %qv{h} = vector.load %q[{h}, %i, 0] : view<{Q}> -> vector<4xf32>')
-        acc = f'%ax{h}'
-        for j in reversed(range(4)):
-            print(f'''      %q{h}_{j} = vector.extract %qv{h}[{j}] : vector<4xf32> -> f32
-      %s{h}_{j} = scalar.fmaf %q{h}_{j}, %k{j}, {acc} : f32''')
-            acc = f'%s{h}_{j}'
-    result = ', '.join(f'%s{h}_0' for h in hs)
-    print(f'      scf.yield {result} : {types}\n    }}')
-    acc = '%zero'
-    for h in hs:
-        print(f'''    %w{h} = view.load %proj[{h}] : view<16xf32> -> f32
-    %wt{h} = scalar.mulf %w{h}, %scale : f32
-    %relu{h} = scalar.maxnumf %dot{h}, %zero : f32
-    %sum{h} = scalar.fmaf %relu{h}, %wt{h}, {acc} : f32''')
-        acc = f'%sum{h}'
-    print('''    %raw = scalar.bitcast %sum15 : f32 to i32
-    %sign = scalar.constant -2147483648 : i32
-    %all = scalar.constant -1 : i32
-    %z = scalar.constant 0 : i32
-    %negative = scalar.cmpi slt, %raw, %z : i32
-    %mask = scf.select %negative, %all, %sign : i32
-    %key = scalar.xori %raw, %mask : i32
-    view.store %key, %score[%g] : i32, view<262144xi32>
-  }''')
-    end()
-
-
 def radix(step, prefix, need):
     # Reverse byte order so the exclusive scan counts strictly larger bins.
     # The unique crossing bin contributes (byte, residual rank) to all threads.
@@ -479,7 +426,6 @@ if __name__ == '__main__':
     pool()
     for wide in (False, True):
         rope(wide)
-        score(wide)
         select(wide)
     extend()
     dense(wide=True)

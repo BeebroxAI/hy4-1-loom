@@ -229,7 +229,7 @@ class Decoder {
     const bool q5Sums = std::getenv("HY4_NATIVE_Q5_SUMS") && std::string_view(std::getenv("HY4_NATIVE_Q5_SUMS")) == "1";
     const bool q8U18 = std::getenv("HY4_NATIVE_Q8_U18") && std::string_view(std::getenv("HY4_NATIVE_Q8_U18")) == "1";
     const bool sparseFused = std::getenv("HY4_NATIVE_SPARSE_FUSED") && std::string(std::getenv("HY4_NATIVE_SPARSE_FUSED")) != "0";
-    const bool ixT2 = std::getenv("HY4_NATIVE_IX_T2") && std::string_view(std::getenv("HY4_NATIVE_IX_T2")) == "1";
+    const bool ixTiles = std::getenv("HY4_NATIVE_IX_T2") && std::string_view(std::getenv("HY4_NATIVE_IX_T2")) == "1";
     const bool sparseWmma = std::getenv("HY4_NATIVE_SPARSE_WMMA") && std::string_view(std::getenv("HY4_NATIVE_SPARSE_WMMA")) == "1";
     // Bit-exact prefill kernels, one bit per session bank so a single
     // process can compare both plans on the same weights.
@@ -547,12 +547,12 @@ class Decoder {
                         if (cmd.name == "combine_32") cmd.args[2] = keys;
                     }
                 }
-                // Exact 2-pool-tile indexer score for wide prefill passes only.
-                // Verification (rows 2..6, verify=true) keeps stock score_wide.
-                if (ixT2 && !verify && cmd.name == "hy4_ix_score" && rows > 1) {
-                    cmd.name = "hy4_ix_score_t2_h16";
+                // Four pool tiles per wave only pay off on full passes.
+                // Shorter ones and verification use score_wide.
+                if (ixTiles && !verify && cmd.name == "hy4_ix_score" && rows == attentionRows) {
+                    cmd.name = "hy4_ix_score_t4";
                     cmd.fn = gpu.resolve(cmd.name);
-                    cmd.extent = Size::Pools64;
+                    cmd.extent = Size::Pools128;
                     cmd.rows = rows;
                     cmd.slot = slot;
                     for (auto& arg : cmd.args) {

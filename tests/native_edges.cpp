@@ -223,6 +223,11 @@ int main(int argc, char** argv) try {
             check(hipMemsetAsync(scoreTile,0xff,expected.size()*4,d.stream),"poison scores");
             pass(tile);
             same("one-pass");
+            check(hipMemsetAsync(scoreTile,0xff,expected.size()*4,d.stream),"poison scores");
+            Dispatch four{d.resolve("hy4_ix_score_t4"),1,1,32,Size::Pools128,
+                          {states,val,val+2048,deep,scoreTile},"score",0,unsigned(tile)};
+            four.launch(d.stream,first);
+            same("four-tile");
             if (rowByRow) { previous(); same("control"); }
             auto time = [&](auto&& run) {
                 d.finish();

@@ -351,7 +351,7 @@ struct Weights {
     }
 };
 
-enum class Size { Fixed, Chunks, Pools, Pools64 };
+enum class Size { Fixed, Chunks, Pools, Pools128 };
 struct Dispatch {
     hipFunction_t fn;
     unsigned x, y, threads;
@@ -366,8 +366,8 @@ struct Dispatch {
         if (extent == Size::Chunks) gx = std::min(x, (pos + rows + 31) / 32);
         // Pool tiles are the slow axis: every row scores a tile while it is cached.
         if (extent == Size::Pools) gx = rows, gy = ((pos + rows - 1) / 4 + 31) / 32, gz = 1;
-        // 2-tile score kernel consumes 64 pool groups per workgroup.
-        if (extent == Size::Pools64) gx = rows, gy = ((pos + rows - 1) / 4 + 63) / 64, gz = 1;
+        // 4-tile score kernel consumes 128 pool groups per workgroup.
+        if (extent == Size::Pools128) gx = rows, gy = ((pos + rows - 1) / 4 + 127) / 128, gz = 1;
         Ptr params[10];
         for (int i = 0; i < 10; ++i) params[i] = &args[i];
         check(hipModuleLaunchKernel(fn, gx, gy, gz, threads, 1, 1, 0, stream, params, nullptr), name.c_str());
