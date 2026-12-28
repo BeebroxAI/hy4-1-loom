@@ -679,10 +679,12 @@ class Decoder {
                         }
                         dest.ops.push_back({gpu.resolve("pack_32768"),256,1,128,Size::Fixed,
                                             {query,q,d},"pack_32768",0,width});
-                    } else if (wide && name == "attend_64" && !shortWindow) {
+                    } else if ((wide || (verify && !split)) && name == "attend_64" && !shortWindow) {
                         // Parallel head reduction wins even during ramp-up
                         // on full 128-row tiles. Pair rows for short tails.
-                        const bool heads = saturated || width>=128;
+                        // Verification uses it to keep partials in LDS: written
+                        // to memory, they slow the output projection after it.
+                        const bool heads = verify || saturated || width>=128;
                         auto& cmd = dest.ops.emplace_back(op);
                         cmd.name = heads ? "batched_share2_64" : "batched_twin_64";
                         cmd.fn = gpu.resolve(cmd.name);
@@ -704,7 +706,10 @@ class Decoder {
                     } else {
                         // Partial results take up to 4.2 MB a row. Keep a pass
                         // inside the 32 MB cache until combine has read them.
-                        const unsigned span = !wide ? attentionRows : saturated ? 4 : 8;
+                        // Verification halves four or more rows, so less is
+                        // left to write back during the output projection.
+                        const unsigned span = wide ? (saturated ? 4 : 8) :
+                            verify && width > 3 ? (width+1)/2 : attentionRows;
                         if (split) {
                             emit(i,i+2,0,split);
                             emit(i,i+2,split,width-split);
