@@ -89,6 +89,18 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - Logits were bit-identical at every compared position, and generated text was the same.
 - `hy4` and `indexer.hsaco` must come from the same build.
 
+### Faster attention (2026-12-28)
+
+| At 131K tokens | Previous build, before and after | New build |
+|---|---:|---:|
+| Reading the prompt | 224.4 s and 224.5 s | **220.9 s (+1.6%)** |
+| Decode with drafting, tok/s | 31.71 and 31.75 | **32.33 (+1.8%)** |
+| Decode without drafting, tok/s | 19.90 and 19.89 | 19.92 |
+
+- With drafting, a 16K-token prompt gained 1.9% and short prompts 0.2%.
+- Logits were bit-identical at every compared position, and all generated text was the same.
+- `hy4` and `mla.hsaco` must come from the same build.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
