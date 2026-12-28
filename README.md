@@ -101,6 +101,16 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - Logits were bit-identical at every compared position, and all generated text was the same.
 - `hy4` and `mla.hsaco` must come from the same build.
 
+### Padded rows for matrix attention (2026-12-28)
+
+| Reading a 131K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 220.8 s and 220.9 s | 593.8 and 593.5 |
+| New kernels | **202.5 s (+9.0%)** | **647.4** |
+
+- The gain is similar at every depth up to 131K, and on short tails from 383 tokens.
+- Logits were bit-identical at every compared position, and all generated text was the same.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
