@@ -251,6 +251,22 @@ def attend(h, capacity, chunks, *, batched=False, variant='attend'):
     end()
 
 
+def fold_helpers():
+    # FP32 multiply-add that reads one half of an FP16 pair directly. The
+    # conversion is exact, so results match a separate one. Also used by
+    # sparse_wmma.py, which is assembled into the same module.
+    reg = 'reg<amdgpu.vgpr x1>'
+    for half in ('lo', 'hi'):
+        print(f'''low.func.def inline target<amdgpu.rdna3_5.core> @mla_fold_{half}(%pair: {reg}, %x: {reg}, %acc: {reg}) -> ({reg}) asm {{
+  %r = v_fma_mix_f32_f16{half}_f32_f32 %pair, %x, %acc
+  return %r
+}}''')
+
+
+def fold(out, pair, k, x, acc):
+    print(f"      {out} = low.invoke @mla_fold_{('lo', 'hi')[k]}({pair}, {x}, {acc}) : (vector<2xf16>, f32, f32) -> (f32)")
+
+
 def attend_chunk(h, cache, part, depth, *, local=False, draft=False, group=1, twin=False):
     # One wave = one head tile x 32 keys. Lane l owns pairs [64*i + 2*l : +2].
     # The first eight pairs are both K and V; keep the loaded row live across
@@ -348,12 +364,10 @@ def attend_chunk(h, cache, part, depth, *, local=False, draft=False, group=1, tw
     for r in range(depth):
         dots = ['%zero'] * len(heads)
         for j in range(9):
-            print(f'      %kv{r}_{j} = vector.extf %half{r}_{j} : vector<2xf16> to vector<2xf32>')
             for k in (1, 0):
-                print(f'      %k{r}_{j}_{k} = vector.extract %kv{r}_{j}[{k}] : vector<2xf32> -> f32')
                 for g, prev in enumerate(dots):
                     dot = f'%dot{r}_{g}_{j}_{k}'
-                    print(f'      {dot} = scalar.fmaf %q{9*g+j}_{k}, %k{r}_{j}_{k}, {prev} : f32')
+                    fold(dot, f'%half{r}_{j}', k, f'%q{9*g+j}_{k}', prev)
                     dots[g] = dot
         for g, dot in enumerate(dots):
             score = warp_sum(dot, f'dot{r}_{g}_sum')
@@ -384,11 +398,13 @@ def attend_chunk(h, cache, part, depth, *, local=False, draft=False, group=1, tw
       %corr{t} = scalar.expf<afn> %diff{t} : f32
       %prob{t} = scalar.expf<afn> %shift{t} : f32
       %ls{t} = scalar.fmaf {den}, %corr{t}, %prob{t} : f32
-      %cv{t} = vector.splat %corr{t} : vector<2xf32>
-      %pv{t} = vector.splat %prob{t} : vector<2xf32>''')
+      %cv{t} = vector.splat %corr{t} : vector<2xf32>''')
             for i in range(8):
-                print(f'''      %old{t}_{i} = vector.mulf {acc[i]}, %cv{t} : vector<2xf32>
-      %new{t}_{i} = vector.fmaf %pv{t}, %kv{r}_{i}, %old{t}_{i} : vector<2xf32>''')
+                print(f'      %old{t}_{i} = vector.mulf {acc[i]}, %cv{t} : vector<2xf32>')
+                for k in range(2):
+                    print(f'      %old{t}_{i}_{k} = vector.extract %old{t}_{i}[{k}] : vector<2xf32> -> f32')
+                    fold(f'%new{t}_{i}_{k}', f'%half{r}_{i}', k, f'%prob{t}', f'%old{t}_{i}_{k}')
+                print(f'      %new{t}_{i} = vector.from_elements %new{t}_{i}_0, %new{t}_{i}_1 : vector<2xf32>')
             m, den = f'%next{t}', f'%ls{t}'
             acc = [f'%new{t}_{i}' for i in range(8)]
         carry.extend([m, den, *acc])
@@ -754,6 +770,7 @@ def project_q(h):
     end()
 
 
+fold_helpers()
 # The correction cache has a separate pointer per slot, but uses absolute RoPE.
 store(32, 1)
 combine(32, 64, raw=True)

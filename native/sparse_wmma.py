@@ -225,14 +225,15 @@ def emit(name, depth, qlds):
     acc_a = [f'%pa{i}' for i in range(8)]
     acc_b = [f'%pa{8+i}' for i in range(8)]
     for r in range(depth):
-        w(f'''      %pAv_{r} = vector.splat %pA_{r} : vector<2xf32>
-      %pBv_{r} = vector.splat %pB_{r} : vector<2xf32>''')
         for i in range(8):
-            w(f'''      %vf_{r}_{i} = vector.extf %vh_{r}_{i} : vector<2xf16> to vector<2xf32>
-      %na_{r}_{i} = vector.fmaf %pAv_{r}, %vf_{r}_{i}, {acc_a[i]} : vector<2xf32>
-      %nb_{r}_{i} = vector.fmaf %pBv_{r}, %vf_{r}_{i}, {acc_b[i]} : vector<2xf32>''')
-            acc_a[i] = f'%na_{r}_{i}'
-            acc_b[i] = f'%nb_{r}_{i}'
+            # @mla_fold_lo/hi (mla.py) convert the FP16 value inside the multiply-add.
+            for side, prob, acc in (('a', '%pA', acc_a), ('b', '%pB', acc_b)):
+                n = f'%n{side}_{r}_{i}'
+                for k, half in enumerate(('lo', 'hi')):
+                    w(f'''      {n}_x{k} = vector.extract {acc[i]}[{k}] : vector<2xf32> -> f32
+      {n}_{k} = low.invoke @mla_fold_{half}(%vh_{r}_{i}, {prob}_{r}, {n}_x{k}) : (vector<2xf16>, f32, f32) -> (f32)''')
+                w(f'      {n} = vector.from_elements {n}_0, {n}_1 : vector<2xf32>')
+                acc[i] = n
     w('      scf.yield ' + ', '.join(acc_a + acc_b) + f' : {pv_types}')
     w('    }')
     w('    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)')
