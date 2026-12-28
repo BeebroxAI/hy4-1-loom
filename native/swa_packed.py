@@ -117,19 +117,31 @@ def presplit_prologue():
 def score_ps(name, hi_view, lo_view, width, offset, init):
     print(f"""  %len{name} = index.constant {width} : index
   %at{name} = index.constant {offset} : index
-  %r{name}0, %r{name}1, %l{name}0, %l{name}1 = scf.for %i{name} = [%c0 to %len{name} step %c16](%p{name}0 = {init[0]} : vector<8xf32>, %p{name}1 = {init[1]} : vector<8xf32>, %tail{name}0 = {init[2]} : vector<8xf32>, %tail{name}1 = {init[3]} : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {{
-    %k{name} = index.add %at{name}, %i{name} : index
-    %qh{name} = vector.load %{hi_view}[%sub, %i{name}] : view<16x{width+8}xf16> -> vector<16xf16>
-    %ql{name} = vector.load %{lo_view}[%sub, %i{name}] : view<16x{width+8}xf16> -> vector<16xf16>
-    %res{name} = vector.fragment<lhs> %ql{name} shape [%c16, %c16] : vector<16xf16>
-    %lhs{name} = vector.fragment<lhs> %qh{name} shape [%c16, %c16] : vector<16xf16>""")
-    for j in range(2):
-        t = name + str(j)
-        print(f"""    %w{t} = vector.load %cachev[%key{j}, %k{name}] : view<4608x576xf16> -> vector<16xf16>
-    %rhs{t} = vector.fragment<rhs> %w{t} shape [%c16, %c16] : vector<16xf16>
-    %coarse{t} = vector.mma %lhs{name}, %rhs{t}, %p{t} : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    %fine{t} = vector.mma %res{name}, %rhs{t}, %tail{t} : vector<16xf16>, vector<16xf16>, vector<8xf32>""")
-    print(f"""    scf.yield %coarse{name}0, %coarse{name}1, %fine{name}0, %fine{name}1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  %r{name}0, %r{name}1, %l{name}0, %l{name}1 = scf.for %i{name} = [%c0 to %len{name} step %c32](%p{name}0 = {init[0]} : vector<8xf32>, %p{name}1 = {init[1]} : vector<8xf32>, %tail{name}0 = {init[2]} : vector<8xf32>, %tail{name}1 = {init[3]} : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {{
+""", end='')
+    # Issue both K16 steps' loads before the first product. This only pays
+    # off with the padded LDS rows.
+    for u in range(2):
+        t = f'{name}{u}'
+        print(f"""    %step{t} = index.constant {16*u} : index
+    %i{t} = index.add %i{name}, %step{t} : index
+    %k{t} = index.add %at{name}, %i{t} : index
+    %qh{t} = vector.load %{hi_view}[%sub, %i{t}] : view<16x{width+8}xf16> -> vector<16xf16>
+    %ql{t} = vector.load %{lo_view}[%sub, %i{t}] : view<16x{width+8}xf16> -> vector<16xf16>
+    %res{t} = vector.fragment<lhs> %ql{t} shape [%c16, %c16] : vector<16xf16>
+    %lhs{t} = vector.fragment<lhs> %qh{t} shape [%c16, %c16] : vector<16xf16>""")
+        for j in range(2):
+            print(f"""    %w{t}_{j} = vector.load %cachev[%key{j}, %k{t}] : view<4608x576xf16> -> vector<16xf16>
+    %rhs{t}_{j} = vector.fragment<rhs> %w{t}_{j} shape [%c16, %c16] : vector<16xf16>""")
+    print('    scf.schedule.fence')
+    acc = [(f'%p{name}{j}', f'%tail{name}{j}') for j in range(2)]
+    for u in range(2):
+        t = f'{name}{u}'
+        for j in range(2):
+            print(f"""    %coarse{t}_{j} = vector.mma %lhs{t}, %rhs{t}_{j}, {acc[j][0]} : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %fine{t}_{j} = vector.mma %res{t}, %rhs{t}_{j}, {acc[j][1]} : vector<16xf16>, vector<16xf16>, vector<8xf32>""")
+            acc[j] = (f'%coarse{t}_{j}', f'%fine{t}_{j}')
+    print(f"""    scf.yield {acc[0][0]}, {acc[1][0]}, {acc[0][1]}, {acc[1][1]} : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
   }}""")
 
 
@@ -236,19 +248,28 @@ def emit_matrix_pack(tag, vpitch, ppitch):
     print(f"""  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %c512 = index.constant 512 : index
   %vv = buffer.view %values[%off] : buffer -> view<512x{vpitch}xf16>
-  %y0, %y1, %pvlow0, %pvlow1 = scf.for %k = [%c0 to %c512 step %c16](%h0 = %init : vector<8xf32>, %h1 = %init : vector<8xf32>, %l0 = %init : vector<8xf32>, %l1 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {{
-    %offset = index.add %tokenrow, %k : index
-    %x = vector.load %probs[%sub, %k] : view<16x{ppitch}xf16> -> vector<16xf16>
-    %xl = vector.load %residual[%sub, %k] : view<16x{ppitch}xf16> -> vector<16xf16>
-    %res = vector.fragment<lhs> %xl shape [%c16, %c16] : vector<16xf16>
-    %lhs = vector.fragment<lhs> %x shape [%c16, %c16] : vector<16xf16>""")
-    for j in range(2):
-        print(f"""    %v{j} = vector.load %vv[%dim{j}, %offset] : view<512x{vpitch}xf16> -> vector<16xf16>
-    %rhs{j} = vector.fragment<rhs> %v{j} shape [%c16, %c16] : vector<16xf16>
-    %coarse{j} = vector.mma %lhs, %rhs{j}, %h{j} : vector<16xf16>, vector<16xf16>, vector<8xf32>
-    %fine{j} = vector.mma %res, %rhs{j}, %l{j} : vector<16xf16>, vector<16xf16>, vector<8xf32>""")
-    print("""    scf.yield %coarse0, %coarse1, %fine0, %fine1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
-  }
+  %y0, %y1, %pvlow0, %pvlow1 = scf.for %k = [%c0 to %c512 step %c32](%h0 = %init : vector<8xf32>, %h1 = %init : vector<8xf32>, %l0 = %init : vector<8xf32>, %l1 = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {{
+""", end='')
+    for u in range(2):
+        print(f"""    %kstep{u} = index.constant {16*u} : index
+    %kk{u} = index.add %k, %kstep{u} : index
+    %offset{u} = index.add %tokenrow, %kk{u} : index
+    %x{u} = vector.load %probs[%sub, %kk{u}] : view<16x{ppitch}xf16> -> vector<16xf16>
+    %xl{u} = vector.load %residual[%sub, %kk{u}] : view<16x{ppitch}xf16> -> vector<16xf16>
+    %res{u} = vector.fragment<lhs> %xl{u} shape [%c16, %c16] : vector<16xf16>
+    %lhs{u} = vector.fragment<lhs> %x{u} shape [%c16, %c16] : vector<16xf16>""")
+        for j in range(2):
+            print(f"""    %v{u}_{j} = vector.load %vv[%dim{j}, %offset{u}] : view<512x{vpitch}xf16> -> vector<16xf16>
+    %rhs{u}_{j} = vector.fragment<rhs> %v{u}_{j} shape [%c16, %c16] : vector<16xf16>""")
+    print('    scf.schedule.fence')
+    acc = [(f'%h{j}', f'%l{j}') for j in range(2)]
+    for u in range(2):
+        for j in range(2):
+            print(f"""    %coarse{u}_{j} = vector.mma %lhs{u}, %rhs{u}_{j}, {acc[j][0]} : vector<16xf16>, vector<16xf16>, vector<8xf32>
+    %fine{u}_{j} = vector.mma %res{u}, %rhs{u}_{j}, {acc[j][1]} : vector<16xf16>, vector<16xf16>, vector<8xf32>""")
+            acc[j] = (f'%coarse{u}_{j}', f'%fine{u}_{j}')
+    print(f"""    scf.yield {acc[0][0]}, {acc[1][0]}, {acc[0][1]}, {acc[1][1]} : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+  }}
   %unscale = vector.splatf 0.0009765625 : vector<8xf32>
   %upper = index.add %col, %c16 : index
   %full0 = vector.addf %y0, %pvlow0 : vector<8xf32>
