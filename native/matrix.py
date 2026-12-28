@@ -306,13 +306,21 @@ def kernel(fmt, gate, job, cached=False):
             print(f"""  %x{s} = vector.load %{codes}[%tile, %k{s}, %lane, 0] : view<4608x48x16x32xi8> -> vector<32xi8>
   %dx{s} = vector.load %{scales}[%tile, %k{s}, %parity, 0] : view<4608x48x2x8xf32> -> vector<8xf32>""")
 
-        # Share each activation across both projections. Issue IQ4 loads two
-        # K fragments at a time: bursts of one or three are slower, and
-        # keeping all six live spills on gfx1151.
-        for s, sb in enumerate(superblocks):
+        # Share each activation across both projections. The IQ4 gate must fit
+        # in 192 VGPRs, so that two of its workgroups can run where one did:
+        # finish one block's sum before the next, and load one K fragment at a
+        # time. Its down kernel gains nothing from that; there, loading two
+        # fragments at a time is faster.
+        tight = gate and fmt=='iq4'
+        order = (0, 2, 1, 3, 5, 4) if tight else range(len(superblocks))
+        burst = 1 if tight else 2
+        for at, s in enumerate(order):
+            sb = superblocks[s]
             if fmt=='iq4':
-                if s%2==0:
-                    for j in range(s,s+2):
+                if at and tight:
+                    print('  scf.schedule.fence')
+                if at%burst==0:
+                    for j in order[at:at+burst]:
                         activation(j, superblocks[j])
                     print('  scf.schedule.fence')
             else:
@@ -337,6 +345,8 @@ def kernel(fmt, gate, job, cached=False):
                     scatter_scale(f'sum{h}{s}')
             for role in roles:
                 p = role+str(s)
+                if tight and role=='u':
+                    print('  scf.schedule.fence')
                 prod = matmul(p, '%w'+p, f'%x{s}')
                 for i in range(8):
                     t = f'{p}_{i}'
@@ -356,12 +366,14 @@ def kernel(fmt, gate, job, cached=False):
                     else:
                         prev = s-2 if gate else s-1
                         print(f'  %p{t} = scalar.fmaf %dx{s}_{i}, %v{t}, %p{role}{prev}_{i} : f32')
-                    if s%3==2:
+                    # The block's last fragment in issue order adds up both chains.
+                    if s%3==(1 if tight else 2):
                         value = f'%p{t}'
                         if gate:
-                            print(f'  %a{t} = scalar.addf %p{t}, %p{role}{s-1}_{i} : f32')
+                            block = s-s%3
+                            print(f'  %a{t} = scalar.addf %p{role}{block+2}_{i}, %p{role}{block+1}_{i} : f32')
                             value = f'%a{t}'
-                        if s%6==5:
+                        if at%6==5:
                             print(f'  %fold{t} = scalar.addf {sums[role,i]}, {value} : f32')
                             value = f'%fold{t}'
                             if s==11:
