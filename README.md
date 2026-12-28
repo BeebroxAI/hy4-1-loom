@@ -67,6 +67,17 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - The gain ranged from +2.9% (60K-token code context) to +4.8% (short chat).
 - Set `HY4_NATIVE_DRAFT_VOCAB=0` to use the full head.
 
+### Faster expert kernels for prompt reading (2026-12-28)
+
+| Reading a 131K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 233.0 s and 233.8 s | 562.6 and 560.7 |
+| New kernels | **229.8 s (+1.4%)** | **570.4** |
+
+- Logits were bit-identical at every compared position, and generated text was the same.
+- In kernel tests on 4,096 tokens, the 5-bit expert layers took about 11% less time and the 4-bit layers about 5% less.
+- `hy4` and `experts.hsaco` must come from the same build: the 5-bit output kernel now uses 256 threads instead of 512.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
