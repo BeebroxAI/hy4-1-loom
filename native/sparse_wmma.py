@@ -5,8 +5,10 @@ CAP = 1048576
 def emit(name, depth, qlds):
     out = []
     w = out.append
-    lds_bytes = 53248 if qlds else 32768
-    sc_byte_off = 36864 if qlds else 0
+    # Query rows are padded by 16 B so the 16 lanes of a fragment load, each
+    # reading its own row, do not all hit the same LDS bank.
+    lds_bytes = 53760 if qlds else 32768
+    sc_byte_off = 37376 if qlds else 0
 
     w(f'''kernel.def export("{name}") @{name}() {{
   %gx = index.constant 2 : index
@@ -42,9 +44,9 @@ def emit(name, depth, qlds):
 
   %bytes = index.constant {lds_bytes} : offset
   %lds = buffer.alloca<workgroup> align(16) %bytes : buffer
-  %qhiv = buffer.view %lds[%off] : buffer -> view<16x576xf16>
-  %qlooff = index.constant 18432 : offset
-  %qliv = buffer.view %lds[%qlooff] : buffer -> view<16x576xf16>
+  %qhiv = buffer.view %lds[%off] : buffer -> view<16x584xf16>
+  %qlooff = index.constant 18688 : offset
+  %qliv = buffer.view %lds[%qlooff] : buffer -> view<16x584xf16>
   %scoff = index.constant {sc_byte_off} : offset
   %scores = buffer.view %lds[%scoff] : buffer -> view<16x256xf32>
   %yv = buffer.view %lds[%off] : buffer -> view<16x512xf32>
@@ -74,8 +76,8 @@ def emit(name, depth, qlds):
   %qahf{hname}_{b} = scalar.extf %qah{hname}_{b} : f16 to f32
   %qad{hname}_{b} = scalar.subf %qa{hname}_{b}, %qahf{hname}_{b} : f32
   %qal{hname}_{b} = scalar.fptrunc %qad{hname}_{b} : f32 to f16
-  view.store %qah{hname}_{b}, %qhiv[{rname}, %c{hname}_{b}] : f16, view<16x576xf16>
-  view.store %qal{hname}_{b}, %qliv[{rname}, %c{hname}_{b}] : f16, view<16x576xf16>''')
+  view.store %qah{hname}_{b}, %qhiv[{rname}, %c{hname}_{b}] : f16, view<16x584xf16>
+  view.store %qal{hname}_{b}, %qliv[{rname}, %c{hname}_{b}] : f16, view<16x584xf16>''')
             for b in range(2):
                 w(f'''  %rc{hname}_{b} = index.add %lane, {K(32*b)} : index
   %rstore{hname}_{b} = index.add %rc{hname}_{b}, {K(512)} : index
@@ -84,8 +86,8 @@ def emit(name, depth, qlds):
   %qrhf{hname}_{b} = scalar.extf %qrh{hname}_{b} : f16 to f32
   %qrd{hname}_{b} = scalar.subf %qr{hname}_{b}, %qrhf{hname}_{b} : f32
   %qrl{hname}_{b} = scalar.fptrunc %qrd{hname}_{b} : f32 to f16
-  view.store %qrh{hname}_{b}, %qhiv[{rname}, %rstore{hname}_{b}] : f16, view<16x576xf16>
-  view.store %qrl{hname}_{b}, %qliv[{rname}, %rstore{hname}_{b}] : f16, view<16x576xf16>''')
+  view.store %qrh{hname}_{b}, %qhiv[{rname}, %rstore{hname}_{b}] : f16, view<16x584xf16>
+  view.store %qrl{hname}_{b}, %qliv[{rname}, %rstore{hname}_{b}] : f16, view<16x584xf16>''')
         w('  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)')
 
     w(f'''  %z8v = vector.splatf 0.0 : vector<8xf32>
@@ -125,8 +127,8 @@ def emit(name, depth, qlds):
     for kk in range(36):
         koff = 16 * kk
         if qlds:
-            w(f'    %lh_{kk} = vector.load %qhiv[%sub, {K(koff)}] : view<16x576xf16> -> vector<16xf16>')
-            w(f'    %ll_{kk} = vector.load %qliv[%sub, {K(koff)}] : view<16x576xf16> -> vector<16xf16>')
+            w(f'    %lh_{kk} = vector.load %qhiv[%sub, {K(koff)}] : view<16x584xf16> -> vector<16xf16>')
+            w(f'    %ll_{kk} = vector.load %qliv[%sub, {K(koff)}] : view<16x584xf16> -> vector<16xf16>')
         else:
             if kk < 32:
                 w(f'    %qab_{kk} = vector.load %qabsv[%hsub, {K(koff)}] : view<32x512xf32> -> vector<16xf32>')

@@ -60,20 +60,22 @@ def position():
 
 
 def presplit_prologue():
-    # LDS layout inside %buf (65536 B, reused by scores/probs/residual AFTER scores barrier):
-    #   0..16383      : qhi  [16 x 512 f16]
-    #   16384..32767  : qlo  [16 x 512 f16]
-    #   32768..34815  : rhi  [16 x 64 f16]
-    #   34816..36863  : rlo  [16 x 64 f16]
+    # LDS layout inside %buf (65536 B, reused by scores/probs/residual AFTER scores barrier).
+    # Each lane of a fragment load reads its own row. Rows are padded by 16 B so
+    # that the 16 lanes do not all hit the same LDS bank.
+    #   0..16639      : qhi  [16 x 520 f16], 512 used
+    #   16640..33279  : qlo  [16 x 520 f16], 512 used
+    #   33280..35583  : rhi  [16 x 72 f16], 64 used
+    #   35584..37887  : rlo  [16 x 72 f16], 64 used
     print('''  %bytes = index.constant 65536 : offset
   %buf = buffer.alloca<workgroup> align(16) %bytes : buffer
-  %o_qlo = index.constant 16384 : offset
-  %o_rhi = index.constant 32768 : offset
-  %o_rlo = index.constant 34816 : offset
-  %qhi = buffer.view %buf[%off] : buffer -> view<16x512xf16>
-  %qlo = buffer.view %buf[%o_qlo] : buffer -> view<16x512xf16>
-  %rhi = buffer.view %buf[%o_rhi] : buffer -> view<16x64xf16>
-  %rlo = buffer.view %buf[%o_rlo] : buffer -> view<16x64xf16>
+  %o_qlo = index.constant 16640 : offset
+  %o_rhi = index.constant 33280 : offset
+  %o_rlo = index.constant 35584 : offset
+  %qhi = buffer.view %buf[%off] : buffer -> view<16x520xf16>
+  %qlo = buffer.view %buf[%o_qlo] : buffer -> view<16x520xf16>
+  %rhi = buffer.view %buf[%o_rhi] : buffer -> view<16x72xf16>
+  %rlo = buffer.view %buf[%o_rlo] : buffer -> view<16x72xf16>
   %qh_row = index.div %tid, %c32 : index
   %qh_col0 = index.rem %tid, %c32 : index
   %qh_col = index.mul %qh_col0, %c16 : index
@@ -87,8 +89,8 @@ def presplit_prologue():
   %qlh{i} = scalar.fptrunc %qd{i} : f32 to f16''')
     print('  %qhv = vector.from_elements ' + ', '.join(f'%qhh{i}' for i in range(16)) + ' : vector<16xf16>')
     print('  %qlv = vector.from_elements ' + ', '.join(f'%qlh{i}' for i in range(16)) + ' : vector<16xf16>')
-    print('''  vector.store %qhv, %qhi[%qh_row, %qh_col] : vector<16xf16>, view<16x512xf16>
-  vector.store %qlv, %qlo[%qh_row, %qh_col] : vector<16xf16>, view<16x512xf16>
+    print('''  vector.store %qhv, %qhi[%qh_row, %qh_col] : vector<16xf16>, view<16x520xf16>
+  vector.store %qlv, %qlo[%qh_row, %qh_col] : vector<16xf16>, view<16x520xf16>
   %c64 = index.constant 64 : index
   %c4 = index.constant 4 : index
   %do_rot = index.cmp ult, %tid, %c64 : index
@@ -106,8 +108,8 @@ def presplit_prologue():
     %rlh{i} = scalar.fptrunc %rd{i} : f32 to f16''')
     print('    %rhv = vector.from_elements ' + ', '.join(f'%rhh{i}' for i in range(16)) + ' : vector<16xf16>')
     print('    %rlv = vector.from_elements ' + ', '.join(f'%rlh{i}' for i in range(16)) + ' : vector<16xf16>')
-    print('''    vector.store %rhv, %rhi[%rh_row, %rh_col] : vector<16xf16>, view<16x64xf16>
-    vector.store %rlv, %rlo[%rh_row, %rh_col] : vector<16xf16>, view<16x64xf16>
+    print('''    vector.store %rhv, %rhi[%rh_row, %rh_col] : vector<16xf16>, view<16x72xf16>
+    vector.store %rlv, %rlo[%rh_row, %rh_col] : vector<16xf16>, view<16x72xf16>
   }
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)''')
 
@@ -117,8 +119,8 @@ def score_ps(name, hi_view, lo_view, width, offset, init):
   %at{name} = index.constant {offset} : index
   %r{name}0, %r{name}1, %l{name}0, %l{name}1 = scf.for %i{name} = [%c0 to %len{name} step %c16](%p{name}0 = {init[0]} : vector<8xf32>, %p{name}1 = {init[1]} : vector<8xf32>, %tail{name}0 = {init[2]} : vector<8xf32>, %tail{name}1 = {init[3]} : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {{
     %k{name} = index.add %at{name}, %i{name} : index
-    %qh{name} = vector.load %{hi_view}[%sub, %i{name}] : view<16x{width}xf16> -> vector<16xf16>
-    %ql{name} = vector.load %{lo_view}[%sub, %i{name}] : view<16x{width}xf16> -> vector<16xf16>
+    %qh{name} = vector.load %{hi_view}[%sub, %i{name}] : view<16x{width+8}xf16> -> vector<16xf16>
+    %ql{name} = vector.load %{lo_view}[%sub, %i{name}] : view<16x{width+8}xf16> -> vector<16xf16>
     %res{name} = vector.fragment<lhs> %ql{name} shape [%c16, %c16] : vector<16xf16>
     %lhs{name} = vector.fragment<lhs> %qh{name} shape [%c16, %c16] : vector<16xf16>""")
     for j in range(2):
