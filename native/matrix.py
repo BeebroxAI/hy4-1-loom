@@ -191,8 +191,9 @@ def kernel(fmt, gate, job, cached=False):
         args += ' inputs'
     # Each IQ4 down wave covers four of the original sixteen K lanes.
     # Fold XOR 8 then 4 before LDS. Gate carries two projections, so keep
-    # eight waves to avoid spilling; Q5 has per-half minima as well.
-    lanes = (8 if gate else 4) if fmt == 'iq4' else 16
+    # eight waves to avoid spilling. Q5 has per-half minima as well: its down
+    # fits in eight waves, its gate needs sixteen.
+    lanes = (8 if gate else 4) if fmt == 'iq4' else (16 if gate else 8)
     columns = 32 if gate else 16
     name = f'expert_{"gate" if gate else "down"}_{fmt}_wmma'
     name += suffix(job) + ('_sums' if cached else '')
@@ -286,11 +287,10 @@ def kernel(fmt, gate, job, cached=False):
                 types = 'vector<32xi8>, i32, f32'+(', f32' if extra else '')
                 group = '%group' if s<6 else '%upper'
                 print(f'  %w{p}, %s{p}, %d{p}{extra} = func.call @expert_{fmt}_codes(%w{role}, %at{s}, {group}) : (buffer, index, index) -> ({types})')
-                if fmt=='iq4':
-                    # The 6-bit multiplier times FP16 is exact in FP32, as
-                    # is the scaled dot (32*128*127*32 < 2**24). Fold it
-                    # once per weight, not eight times per token fragment.
-                    print(f"""  %factor{p} = scalar.sitofp %s{p} : i32 to f32
+                # The 6-bit multiplier times FP16 is exact in FP32, as is the
+                # scaled dot (below 2**24 for both formats). Fold it once per
+                # weight, not eight times per token fragment.
+                print(f"""  %factor{p} = scalar.sitofp %s{p} : i32 to f32
   %weight{p} = scalar.mulf %d{p}, %factor{p} : f32""")
         print("""  %first = view.load %starts[%by] : view<512xi32> -> i32
   %origin = index.cast %first : i32 to index
@@ -306,18 +306,17 @@ def kernel(fmt, gate, job, cached=False):
             print(f"""  %x{s} = vector.load %{codes}[%tile, %k{s}, %lane, 0] : view<4608x48x16x32xi8> -> vector<32xi8>
   %dx{s} = vector.load %{scales}[%tile, %k{s}, %parity, 0] : view<4608x48x2x8xf32> -> vector<8xf32>""")
 
-        # Share each activation across both projections. Stage three K
-        # fragments ahead and issue the second burst before folding the
-        # first XOR pair; keeping all six live spills on gfx1151.
+        # Share each activation across both projections. Issue IQ4 loads two
+        # K fragments at a time: bursts of one or three are slower, and
+        # keeping all six live spills on gfx1151.
         for s, sb in enumerate(superblocks):
-            if gate and lanes==8:
-                if s in (0,2):
-                    first = 0 if s==0 else 3
-                    for j in range(first,first+3):
+            if fmt=='iq4':
+                if s%2==0:
+                    for j in range(s,s+2):
                         activation(j, superblocks[j])
                     print('  scf.schedule.fence')
             else:
-                if (lanes==4 or (cached and gate)) and s%3==2:
+                if cached and gate and s%3==2:
                     # Q5 gate needs <=192 VGPRs to fit its 32-wave CTA.
                     # Delay the third fragment until the first pair retires.
                     print('  scf.schedule.fence')
@@ -346,13 +345,12 @@ def kernel(fmt, gate, job, cached=False):
                         print(f"""  %f{t} = scalar.sitofp %dot{t}i : i32 to f32
   %v{t} = scalar.mulf %weight{p}, %f{t} : f32""")
                     else:
-                        print(f"""  %int{t} = scalar.muli %dot{t}i, %s{p} : i32
-  %f{t} = scalar.sitofp %int{t} : i32 to f32""")
+                        print(f"  %f{t} = scalar.sitofp %dot{t}i : i32 to f32")
                         first, second = ('hi','lo') if role=='g' else ('lo','hi')
                         print(f"""  %one{t} = scalar.mulf %m{p}, %sum{first}{s}_{i} : f32
   %both{t} = scalar.fmaf %m{p}, %sum{second}{s}_{i}, %one{t} : f32
   %neg{t} = scalar.negf %both{t} : f32
-  %v{t} = scalar.fmaf %d{p}, %f{t}, %neg{t} : f32""")
+  %v{t} = scalar.fmaf %weight{p}, %f{t}, %neg{t} : f32""")
                     if s%3==0 or gate and s%3==1:
                         print(f'  %p{t} = scalar.mulf %dx{s}_{i}, %v{t} : f32')
                     else:

@@ -782,7 +782,7 @@ class Decoder {
                             const bool sumsUse = bigJobs && q5Sums && !name.ends_with("iq4");
                             cmd.name += string("_wmma") + (bigJobs ? "_j512" : "") + (sumsUse ? "_sums" : "");
                             cmd.x = pairGate ? 48 : 96;
-                            cmd.threads = name.ends_with("iq4") ? (pairGate ? 512 : 128) : (pairGate ? 1024 : 512);
+                            cmd.threads = name.ends_with("iq4") ? (pairGate ? 512 : 128) : (pairGate ? 1024 : 256);
                             if (pairGate) cmd.args = {op.args[0],op.args[1],routes,hidden,matrixW};
                             else cmd.args = {op.args[0], routes, matrixW, down, sumsUse ? hidden : nullptr};
                         } else cmd.name += sharing;

@@ -428,7 +428,7 @@ int main(int argc, char** argv) try {
                         launch("expert_gather",3,256,{destinations,packedTiles,iq,idscale,gateInputs},512);
                         launch("expert_gate_"+quant+"_wmma",48,quant=="q5" ? 1024 : 512,
                                {weights,weights,destinations,gateInputs,packedTiles},groups);
-                    } else launch("expert_down_"+quant+"_wmma",96,quant=="iq4" ? 128 : 512,
+                    } else launch("expert_down_"+quant+"_wmma",96,quant=="iq4" ? 128 : 256,
                                   {weights,destinations,packedTiles,out},groups);
                 };
                 if (gate) {
@@ -448,7 +448,7 @@ int main(int argc, char** argv) try {
                 Dispatch prior{nullptr,48,unsigned(groups),quant=="iq4" ? 512u : 1024u,Size::Fixed,
                                {weights,weights,destinations,gateInputs,packedTiles},symbol};
                 if (!gate) {
-                    prior.x=96; prior.threads=quant=="iq4" ? 128 : 512;
+                    prior.x=96; prior.threads=quant=="iq4" ? 128 : 256;
                     prior.args={weights,destinations,packedTiles,out};
                 }
                 if (control) check(hipModuleGetFunction(&prior.fn,control,symbol.c_str()),"expert baseline");
