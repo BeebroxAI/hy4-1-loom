@@ -124,6 +124,18 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - Logits were bit-identical at 64 positions after the full prompt, and all 20 generated texts were the same.
 - Both builds found 12 of 12 facts hidden in the prompt.
 
+### 4-bit expert gate in fewer registers (2026-12-28)
+
+| Reading a 131K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 202.5 s and 202.7 s | 647.4 and 646.6 |
+| New kernels | **198.4 s (+2.1%)** | **660.8** |
+
+- The gate kernel now fits in 192 vector registers, so two of its workgroups can run where one did.
+- Includes attention kernels that load data further ahead, worth +0.7% when tested alone.
+- Logits were bit-identical at every compared position, and all generated text was the same.
+- The 512K figures above were measured before this change.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
