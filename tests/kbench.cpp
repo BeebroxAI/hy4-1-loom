@@ -107,7 +107,7 @@ int main(int argc, char** argv) try {
                     Dispatch pack{d.resolve("wmma_pack_"+to_string(k*heads)),blocks*heads/8,width/32,256,Size::Fixed,
                                   {q,scales,packedX,packedD},"pack"};
                     string kernel = heads>1 ? name : "qmv_"+to_string(k)+"_"+to_string(n);
-                    Dispatch mm{d.resolve("wmma_"+kernel),n*heads/32,width/32,256,Size::Fixed,
+                    Dispatch mm{d.resolve("wmma_"+kernel),n*heads/(k==192 ? 128 : 32),width/32,256,Size::Fixed,
                                 {direct ? weights : packedW,packedX,packedD,y},"wmma"};
                     check(hipMemsetAsync(y,0xff,rows.size()*4,d.stream),"poison matrix");
                     if (!direct) layout.launch(d.stream,0);

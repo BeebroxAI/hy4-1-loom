@@ -666,7 +666,7 @@ class Decoder {
                         const bool u18 = q8U18 && rows == 1024 &&
                             ((k == 3072 && (n == 17984 || n == 9792)) || (k == 16384 && n == 3072));
                         const string projectUse = u18 ? "w2_u18_" + to_string(k) + "_" + to_string(n) : project;
-                        dest.ops.push_back({gpu.resolve(projectUse), u18 ? 4u : n/32, u18 ? n/32 : rows/32, 256, Size::Fixed,
+                        dest.ops.push_back({gpu.resolve(projectUse), u18 ? 4u : k==192 ? n/128 : n/32, u18 ? n/32 : rows/32, 256, Size::Fixed,
                                             {packed, matrixX, matrixD, row(op.args[3],base)}, projectUse});
                     }
                     first = i+1;

@@ -90,6 +90,71 @@ def weights(k, n, palette=False, heads=1):
 }}""")
 
 
+def project_whole(n, heads):
+    # K=192 is only six groups: one wave sums all of them for its 16 output
+    # columns, so nothing crosses LDS. Eight waves share a workgroup.
+    k, b, total = 192, 6, n*heads
+    start(f'wmma_heads_{k}_{n}_{heads}', total//128, 32, 'w x dx y')
+    print(f"""  %sc = index.constant {total*(b+1)*32} : offset
+  %wv = buffer.view %w[%off] : buffer -> view<{total//32}x{b+1}x32x32xi8>
+  %wd = buffer.view %w[%sc] : buffer -> view<{total//32}x{b+1}x32xf16>
+  %xv = buffer.view %x[%off] : buffer -> view<32x{b*heads}x32x32xi8>
+  %sv = buffer.view %dx[%off] : buffer -> view<32x{b*heads}x2x2x8xf32>
+  %yv = buffer.view %y[%off] : buffer -> view<1024x32768xf32>
+  %wave = index.div %tid, %c32 : index
+  %thread = index.rem %tid, %c32 : index
+  %parity = index.div %thread, %c16 : index
+  %lane0 = index.rem %tid, %c16 : index
+  %lane1 = index.add %lane0, %c16 : index
+  %slot0 = index.madd %bx, %c8, %wave : index
+  %slot = index.assume %slot0 [range(%slot0, 0, {total//16-1})] : index
+  %tile = index.div %slot, %c2 : index
+  %side = index.rem %slot, %c2 : index
+  %column = index.madd %side, %c16, %lane0 : index
+  %colsperhead = index.constant {n//32} : index
+  %head = index.div %tile, %colsperhead : index
+  %groups = index.constant {b} : index
+  %headbase = index.mul %head, %groups : index
+  %schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+  %zeros = vector.splati 0 : vector<8xi32>
+  %init = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xi32>
+  %z = scalar.constant 0.0 : f32""")
+    # The lower half of the reference XOR tree: distances 4, 2, 1.
+    order = (0, 4, 2, 1, 5, 3)
+    for g in order:
+        print(f"""  %g{g} = index.constant {g} : index
+  %xr{g} = index.add %headbase, %g{g} : index
+  %xk{g} = index.assume %xr{g} [range(%xr{g}, 0, {b*heads-1})] : index
+  %w{g} = vector.load %wv[%tile, %g{g}, %column, 0] : view<{total//32}x{b+1}x32x32xi8> -> vector<32xi8>
+  %h{g} = view.load %wd[%tile, %g{g}, %column] : view<{total//32}x{b+1}x32xf16> -> f16
+  %scale{g} = scalar.extf %h{g} : f16 to f32""")
+        for m in (0,1):
+            print(f"""  %x{g}_{m} = vector.load %xv[%by, %xk{g}, %lane{m}, 0] : view<32x{b*heads}x32x32xi8> -> vector<32xi8>
+  %dx{g}_{m} = vector.load %sv[%by, %xk{g}, {m}, %parity, 0] : view<32x{b*heads}x2x2x8xf32> -> vector<8xf32>""")
+        for m in (0,1):
+            dot = matmul(f'{g}{m}', f'%w{g}', f'%x{g}_{m}')
+            for i in range(8):
+                tag = f'{g}_{8*m+i}'
+                print(f"""  %int{tag} = vector.extract {dot}[{i}] : vector<8xi32> -> i32
+  %float{tag} = scalar.sitofp %int{tag} : i32 to f32
+  %prod{tag} = scalar.mulf %scale{g}, %float{tag} : f32
+  %mul{tag} = vector.extract %dx{g}_{m}[{i}] : vector<8xf32> -> f32
+  %a{tag} = scalar.fmaf %mul{tag}, %prod{tag}, %z : f32""")
+    print("""  %m0 = index.madd %by, %c32, %parity : index
+  %n0 = index.madd %tile, %c32, %column : index""")
+    for j in range(16):
+        print(f"""  %even{j} = scalar.addf %a0_{j}, %a4_{j} : f32
+  %evens{j} = scalar.addf %even{j}, %a2_{j} : f32
+  %odd{j} = scalar.addf %a1_{j}, %a5_{j} : f32
+  %odds{j} = scalar.addf %odd{j}, %a3_{j} : f32
+  %sum{j} = scalar.addf %evens{j}, %odds{j} : f32
+  %skip{j} = index.constant {2*j} : index
+  %to{j} = index.add %m0, %skip{j} : index
+  %row{j} = index.assume %to{j} [range(%to{j}, 0, 1023)] : index
+  view.store %sum{j}, %yv[%row{j}, %n0] : f32, view<1024x32768xf32>""")
+    print('  kernel.return\n}')
+
+
 def project(k, n, heads=1, *, tail=False):
     b = k//32
     shape = f'heads_{k}_{n}_{heads}' if heads>1 else f'qmv_{k}_{n}'
@@ -127,16 +192,11 @@ def project(k, n, heads=1, *, tail=False):
     typ = ', '.join('f32' for _ in slots)
     # Fold reference lanes 0+16, 8+24, then the two sums. Keep 8 waves
     # instead of an entire 32-wave group for each 32x32 result.
-    offsets = (0,) if b==6 else (0,8) if b==16 else (0,16,8,24)
-    if b==6:
-        # Two lanes correspond to the zeros of the reference XOR tree.
-        print("""  %last = index.constant 5 : index
-  %real = index.cmp ult, %wave, %stop : index
-  %kwave = index.min %wave, %last : index""")
+    offsets = (0,8) if b==16 else (0,16,8,24)
     for t,off in enumerate(offsets):
         names = ', '.join(f'%s{t}_{j}' for j in range(32))
         states = ', '.join(f'%a{t}_{j} = %z : f32' for j in range(32))
-        print(f"""  %base{t} = index.add {'%kwave' if b==6 else '%wave'}, %c{off} : index
+        print(f"""  %base{t} = index.add %wave, %c{off} : index
   {names} = scf.for %i{t} = [%c0 to {'%stop' if off<16 else '%short'} step %c32]({states}) -> ({typ}) {{
     %raw{t} = index.add %base{t}, %i{t} : index
     %k{t} = index.assume %raw{t} [range(%raw{t}, 0, {b-1})] : index
@@ -163,10 +223,7 @@ def project(k, n, heads=1, *, tail=False):
                 print(f'  %half{t}_{j} = scalar.addf %s{t-1}_{j}, %s{t}_{j} : f32')
     for j,(m,c,i) in enumerate(slots):
         value = f'%half1_{j}'
-        if b==6:
-            print(f'  %sum{j} = scf.select %real, %s0_{j}, %z : f32')
-            value = f'%sum{j}'
-        elif b>16:
+        if b>16:
             print(f'  %sum{j} = scalar.addf %half1_{j}, %half3_{j} : f32')
             value = f'%sum{j}'
         print(f'  view.store {value}, %lds[{2*m+c}, %wave, {i}, %thread] : f32, view<4x8x8x32xf32>')
@@ -201,4 +258,4 @@ def generate():
             project(k,n,tail=True)
     for k,n,h in multi:
         weights(k,n,heads=h)
-        project(k,n,h)
+        project_whole(n,h) if k==192 else project(k,n,h)

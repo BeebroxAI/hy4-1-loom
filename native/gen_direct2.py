@@ -16,6 +16,16 @@ def _mm_lines(tag, w, x):
     return buf.getvalue().splitlines(), prod
 
 
+def helpers():
+    # The accumulator-tied form lets the compiler pair two multiply-adds.
+    reg = "reg<amdgpu.vgpr x1>"
+    return f"""low.func.def inline target<amdgpu.rdna3_5.core> @q8_mac(%acc: {reg}, %a: {reg}, %b: {reg}) -> ({reg}) asm {{
+  %r = v_fmac_f32 %acc, %a, %b
+  return %r
+}}
+"""
+
+
 def emit(k, n, *, wm, wn, tm=32, ku=1, cluster=False, tag=""):
     b = k // 32
     tn = 32
@@ -101,14 +111,20 @@ def emit(k, n, *, wm, wn, tm=32, ku=1, cluster=False, tag=""):
                 mlines, prod = _mm_lines(f"{fm}{c}u{u}", f"%w_{u}_{c}", f"%x_{u}_{fm}")
                 for ln in mlines:
                     p("    " + ln.strip())
-                for i in range(8):
-                    slot = (fm * 2 + c) * 8 + i
+                # Issue the conversions, products and sums of a fragment in
+                # turn: they pair better and need fewer registers.
+                cells = [(fm * 2 + c) * 8 + i for i in range(8)]
+                for i, slot in enumerate(cells):
                     p(f"    %dxe_{u}_{slot} = vector.extract %dx_{u}_{fm}[{i}] : vector<8xf32> -> f32")
                     p(f"    %di_{u}_{slot} = vector.extract {prod}[{i}] : vector<8xi32> -> i32")
                     p(f"    %df_{u}_{slot} = scalar.sitofp %di_{u}_{slot} : i32 to f32")
+                p("    scf.schedule.fence")
+                for slot in cells:
                     p(f"    %pr_{u}_{slot} = scalar.mulf %ws_{u}_{c}, %df_{u}_{slot} : f32")
+                p("    scf.schedule.fence")
+                for slot in cells:
                     prev = f"%lc{slot}" if u == 0 else f"%nu_{u-1}_{slot}"
-                    p(f"    %nu_{u}_{slot} = scalar.fmaf %dxe_{u}_{slot}, %pr_{u}_{slot}, {prev} : f32")
+                    p(f"    %nu_{u}_{slot} = low.invoke @q8_mac({prev}, %dxe_{u}_{slot}, %pr_{u}_{slot}) : (f32, f32, f32) -> (f32)")
     p(f"    scf.yield {', '.join(f'%nu_{ku-1}_{i}' for i in range(nacc))} : {types}")
     p("  }")
 

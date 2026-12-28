@@ -232,5 +232,6 @@ if __name__ == '__main__':
                 qmv(k, n, h, width=width)
 
 # Opt-in Q8 wave-owned direct variants (HY4_NATIVE_Q8_U18=1).
+print(_q8u18.helpers())
 for _k, _n in ((3072, 17984), (16384, 3072), (3072, 9792)):
-    print(_q8u18.emit(_k, _n, wm=1, wn=8, tm=32, ku=2, cluster=False, tag="u18"))
+    print(_q8u18.emit(_k, _n, wm=1, wn=8, tm=32, ku=4, cluster=False, tag="u18"))
