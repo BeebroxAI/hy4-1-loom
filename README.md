@@ -111,6 +111,19 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - The gain is similar at every depth up to 131K, and on short tails from 383 tokens.
 - Logits were bit-identical at every compared position, and all generated text was the same.
 
+### Full 512K context with the 2026-12-28 kernels
+
+| At 523K tokens | Kernels of 2026-12-27 | Kernels of 2026-12-28 |
+|---|---:|---:|
+| Reading the whole prompt | 1,172.3 s | **964.1 s (+21.6%)** |
+| Decode without drafting, tok/s | 17.84 | 17.93 |
+| Decode with drafting, list prompt, tok/s | 35.63 | 37.71 |
+| Decode with drafting, thinking prompt, tok/s | 25.49 | 26.76 |
+
+- One pass per build. From an empty cache, the new kernels read 131K tokens in 202.0 s and 262K in 431.5 s.
+- Logits were bit-identical at 64 positions after the full prompt, and all 20 generated texts were the same.
+- Both builds found 12 of 12 facts hidden in the prompt.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
