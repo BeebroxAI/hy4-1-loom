@@ -160,6 +160,19 @@ Full 512K context, repeated with these kernels (one pass per build):
 - Logits were bit-identical at every compared position, and all generated text was the same.
 - It uses about 1.1 GiB more memory at 512K. `hy4` and `indexer.hsaco` must come from the same build.
 
+Full 512K context, repeated with these kernels (one pass per build):
+
+| From an empty cache | Before | With this change |
+|---|---:|---:|
+| Reading 131K tokens | 197.6 s | **193.7 s (+2.0%)** |
+| Reading 262K tokens | 422.2 s | **402.1 s (+5.0%)** |
+| Reading 523K tokens | 944.1 s | **832.7 s (+13.4%)** |
+| Decode at 523K without drafting, tok/s | 17.94 | 17.93 |
+| Decode at 523K with drafting, list prompt, tok/s | 37.74 | 37.72 |
+| Decode at 523K with drafting, thinking prompt, tok/s | 26.78 | 26.76 |
+
+- Logits were bit-identical at 64 positions after each of the three depths, all 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
