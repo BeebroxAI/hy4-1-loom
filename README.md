@@ -134,7 +134,19 @@ tokens of the conversation. Checking still uses the full head, so a missing toke
 - The gate kernel now fits in 192 vector registers, so two of its workgroups can run where one did.
 - Includes attention kernels that load data further ahead, worth +0.7% when tested alone.
 - Logits were bit-identical at every compared position, and all generated text was the same.
-- The 512K figures above were measured before this change.
+
+Full 512K context, repeated with these kernels (one pass per build):
+
+| From an empty cache | Before | With this change |
+|---|---:|---:|
+| Reading 131K tokens | 202.0 s | 197.6 s |
+| Reading 262K tokens | 431.5 s | 422.2 s |
+| Reading 523K tokens | 964.1 s | **944.1 s (+2.1%)** |
+| Decode at 523K without drafting, tok/s | 17.93 | 17.94 |
+| Decode at 523K with drafting, list prompt, tok/s | 37.71 | 37.74 |
+
+- All 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+- A prompt that exactly fills the context is accepted; one token more is rejected.
 
 ## Prefill optimizations and output exactness
 
