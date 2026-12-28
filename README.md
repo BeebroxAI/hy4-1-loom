@@ -173,6 +173,17 @@ Full 512K context, repeated with these kernels (one pass per build):
 
 - Logits were bit-identical at 64 positions after each of the three depths, all 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
 
+### Faster 8-bit projections (2026-12-29)
+
+| Reading a 131K-token prompt | Time | Tokens/s |
+|---|---:|---:|
+| Previous kernels, before and after | 193.8 s and 194.4 s | 676.5 and 674.3 |
+| New kernels | **190.7 s (+1.6%)** | **687.5** |
+
+- The weights stay 8-bit. Only the order of independent instructions, the loads and the split of work between waves changed.
+- Logits were bit-identical at every compared position, and all generated text was the same. Decode is unchanged.
+- `hy4` and `batch.hsaco` must come from the same build.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
