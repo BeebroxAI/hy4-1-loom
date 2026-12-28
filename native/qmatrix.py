@@ -183,44 +183,86 @@ def project(k, n, heads=1, *, tail=False):
   %zeros = vector.splati 0 : vector<8xi32>
   %init = vector.fragment<init> %zeros shape [%c16, %c16] : vector<8xi32>
   %z = scalar.constant 0.0 : f32
-  %stop = index.constant {b} : index
-  %short = index.constant {b//32*32} : index
   %bytes = index.constant 32768 : offset
   %buf = buffer.alloca<workgroup> align(16) %bytes : buffer
   %lds = buffer.view %buf[%off] : buffer -> view<4x8x8x32xf32>""")
     slots = [(m,c,i) for m in range(2) for c in range(2) for i in range(8)]
-    typ = ', '.join('f32' for _ in slots)
     # Fold reference lanes 0+16, 8+24, then the two sums. Keep 8 waves
     # instead of an entire 32-wave group for each 32x32 result.
     offsets = (0,8) if b==16 else (0,16,8,24)
-    for t,off in enumerate(offsets):
-        names = ', '.join(f'%s{t}_{j}' for j in range(32))
-        states = ', '.join(f'%a{t}_{j} = %z : f32' for j in range(32))
-        print(f"""  %base{t} = index.add %wave, %c{off} : index
-  {names} = scf.for %i{t} = [%c0 to {'%stop' if off<16 else '%short'} step %c32]({states}) -> ({typ}) {{
-    %raw{t} = index.add %base{t}, %i{t} : index
-    %k{t} = index.assume %raw{t} [range(%raw{t}, 0, {b-1})] : index
-    %ix{t} = index.add %headbase, %k{t} : index
-    %xk{t} = index.assume %ix{t} [range(%ix{t}, 0, {b*heads-1})] : index""")
+
+    def load(g, at):
+        print(f"""  %raw{g} = index.add %wave, {at} : index
+  %k{g} = index.assume %raw{g} [range(%raw{g}, 0, {b-1})] : index
+  %ix{g} = index.add %headbase, %k{g} : index
+  %xk{g} = index.assume %ix{g} [range(%ix{g}, 0, {b*heads-1})] : index""")
         for p in (0,1):
-            tag = f'{t}{p}'
-            print(f"""    %w{tag} = vector.load %wv[%bx, %k{t}, %lane{p}, 0] : view<{n//32}x{pitch}x32x32xi8> -> vector<32xi8>
-    %h{tag} = view.load %wd[%bx, %k{t}, %lane{p}] : view<{n//32}x{pitch}x32xf16> -> f16
-    %x{tag} = vector.load %xv[%by, %xk{t}, %lane{p}, 0] : view<32x{b*heads}x32x32xi8> -> vector<32xi8>
-    %dx{tag} = vector.load %sv[%by, %xk{t}, {p}, %parity, 0] : view<32x{b*heads}x2x2x8xf32> -> vector<8xf32>
-    %scale{tag} = scalar.extf %h{tag} : f16 to f32""")
-        dots = {(m,c):matmul(f'{t}{m}{c}',f'%w{t}{c}',f'%x{t}{m}') for m in (0,1) for c in (0,1)}
-        for j,(m,c,i) in enumerate(slots):
-            tag = f'{t}_{j}'
-            print(f"""    %int{tag} = vector.extract {dots[m,c]}[{i}] : vector<8xi32> -> i32
-    %float{tag} = scalar.sitofp %int{tag} : i32 to f32
-    %prod{tag} = scalar.mulf %scale{t}{c}, %float{tag} : f32
-    %mul{tag} = vector.extract %dx{t}{m}[{i}] : vector<8xf32> -> f32
-    %next{tag} = scalar.fmaf %mul{tag}, %prod{tag}, %a{tag} : f32""")
-        print(f'    scf.yield {names.replace("%s","%next")} : {typ}\n  }}')
+            tag = f'{g}_{p}'
+            print(f"""  %w{tag} = vector.load %wv[%bx, %k{g}, %lane{p}, 0] : view<{n//32}x{pitch}x32x32xi8> -> vector<32xi8>
+  %h{tag} = view.load %wd[%bx, %k{g}, %lane{p}] : view<{n//32}x{pitch}x32xf16> -> f16
+  %x{tag} = vector.load %xv[%by, %xk{g}, %lane{p}, 0] : view<32x{b*heads}x32x32xi8> -> vector<32xi8>
+  %dx{tag} = vector.load %sv[%by, %xk{g}, {p}, %parity, 0] : view<32x{b*heads}x2x2x8xf32> -> vector<8xf32>""")
+
+    def accumulate(g, prev):
+        for p in (0,1):
+            print(f'  %scale{g}_{p} = scalar.extf %h{g}_{p} : f16 to f32')
+        dots = {(m,c):matmul(f'{g}_{m}{c}',f'%w{g}_{c}',f'%x{g}_{m}') for m in (0,1) for c in (0,1)}
+        for (m,c),dot in dots.items():
+            # Conversions, products and sums in turn, as in gen_direct2.
+            cells = [(f'{g}_{j}',j,s[2]) for j,s in enumerate(slots) if s[:2]==(m,c)]
+            for tag,j,i in cells:
+                print(f"""  %int{tag} = vector.extract {dot}[{i}] : vector<8xi32> -> i32
+  %float{tag} = scalar.sitofp %int{tag} : i32 to f32
+  %mul{tag} = vector.extract %dx{g}_{m}[{i}] : vector<8xf32> -> f32""")
+            print('  scf.schedule.fence')
+            for tag,j,i in cells:
+                print(f'  %prod{tag} = scalar.mulf %scale{g}_{c}, %float{tag} : f32')
+            print('  scf.schedule.fence')
+            for tag,j,i in cells:
+                if prev:
+                    print(f'  %acc{tag} = low.invoke @q8_mac({prev[j]}, %mul{tag}, %prod{tag}) : (f32, f32, f32) -> (f32)')
+                else:
+                    print(f'  %acc{tag} = scalar.fmaf %mul{tag}, %prod{tag}, %z : f32')
+        return [f'%acc{g}_{j}' for j in range(32)]
+
+    def fold(t):
         if t%2:
             for j in range(32):
-                print(f'  %half{t}_{j} = scalar.addf %s{t-1}_{j}, %s{t}_{j} : f32')
+                print(f'  %half{t}_{j} = scalar.addf {sums[t-1][j]}, {sums[t][j]} : f32')
+
+    sums = [None]*len(offsets)
+    ends = [b if off<16 else b//32*32 for off in offsets]
+    if b <= 256:
+        # Issue each group's loads while the one before it computes. Two
+        # groups ahead spills registers.
+        groups = [(t,at) for t,off in enumerate(offsets) for at in range(off, off+ends[t], 32) if at < b]
+        for g,(t,at) in enumerate(groups):
+            print(f'  %skip{g} = index.constant {at} : index')
+            if g == 0:
+                load(0, '%skip0')
+                continue
+            load(g, f'%skip{g}')
+            print('  scf.schedule.fence')
+            before = groups[g-1][0]
+            sums[before] = accumulate(g-1, sums[before])
+            if before != t:
+                fold(before)
+        print('  scf.schedule.fence')
+        sums[t] = accumulate(g, sums[t])
+        fold(t)
+    else:
+        # Unrolled, these would outgrow the instruction cache.
+        typ = ', '.join('f32' for _ in slots)
+        for t,off in enumerate(offsets):
+            names = [f'%s{t}_{j}' for j in range(32)]
+            states = [f'%a{t}_{j}' for j in range(32)]
+            print(f"""  %end{t} = index.constant {ends[t]} : index
+  {', '.join(names)} = scf.for %i{t} = [%c0 to %end{t} step %c32]({', '.join(a+' = %z : f32' for a in states)}) -> ({typ}) {{
+  %at{t} = index.add %i{t}, %c{off} : index""")
+            load(t, f'%at{t}')
+            print(f"  scf.yield {', '.join(accumulate(t, states))} : {typ}\n  }}")
+            sums[t] = names
+            fold(t)
     for j,(m,c,i) in enumerate(slots):
         value = f'%half1_{j}'
         if b>16:
