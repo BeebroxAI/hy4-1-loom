@@ -232,6 +232,20 @@ Hy4.1-flash with a 262K-token context, previous build before and after the new o
 - Logits were bit-identical at every compared position, and all generated text was the same.
 - `hy4` and `indexer.hsaco` must come from the same build.
 
+Full 512K context, repeated with this build (one pass per build):
+
+| From an empty cache | Before | With this change |
+|---|---:|---:|
+| Reading 131K tokens | 191.1 s | 191.0 s |
+| Reading 262K tokens | 395.2 s | **389.5 s (+1.5%)** |
+| Reading 523K tokens | 819.0 s | **807.8 s (+1.4%)** |
+| Decode at 131K without drafting, tok/s | 19.89 | **20.18 (+1.5%)** |
+| Decode at 262K without drafting, tok/s | 19.16 | **19.90 (+3.9%)** |
+| Decode at 523K without drafting, tok/s | 17.92 | **19.30 (+7.7%)** |
+
+- Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+- The earlier run had no drafter loaded, so drafted decode is not compared here.
+
 ### Faster 8-bit projections (2026-12-29)
 
 | Reading a 131K-token prompt | Time | Tokens/s |
