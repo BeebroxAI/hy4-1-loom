@@ -4,7 +4,7 @@ Credits and third-party notices
 The engine code in this repository is Copyright (c) 2026 Beebrox AI, MIT License (see LICENSE).
 No model weights are included. setup.sh downloads them from their publishers, and their own licenses apply.
 
-1. Tencent Hy team: the Hy4.1-flash model and its DFly2.1 drafter. The engine can load that drafter; setup.sh does not fetch it.
+1. Tencent Hy team: the Hy4.1-flash and Hy4-flash models, and the DFly2.1 drafter. The engine can load that drafter; setup.sh does not fetch it.
    https://huggingface.co/tencent/Hy4.1-flash
    Tencent Hy License 1.0 (licenses/Tencent-Hy-License-1.0.txt). It applies to the model and to every quantized
    version of it. Section 10 asks some large commercial model services for a separate license.
@@ -15,7 +15,7 @@ No model weights are included. setup.sh downloads them from their publishers, an
    MIT License (licenses/Project-Maya-MIT.txt), which also names Niko1221 and the Strata contributors.
    Several kernels here follow the order of arithmetic in Maya's kernels.
 
-3. AngelSlim (Tencent): the DFly2-B6 drafter, trained for Hy4-flash
+3. AngelSlim (Tencent): the DFly2-B6 drafter, trained for Hy4-flash and used by default
    https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6
    Apache License 2.0 (licenses/AngelSlim-DFly2-B6-Apache-2.0.txt)
 
