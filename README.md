@@ -184,6 +184,19 @@ Full 512K context, repeated with these kernels (one pass per build):
 - Logits were bit-identical at every compared position, and all generated text was the same. Decode is unchanged.
 - `hy4` and `batch.hsaco` must come from the same build.
 
+Full 512K context, repeated with these kernels (one pass per build):
+
+| From an empty cache | Before | With this change |
+|---|---:|---:|
+| Reading 131K tokens | 193.7 s | **190.4 s (+1.7%)** |
+| Reading 262K tokens | 402.1 s | **395.6 s (+1.6%)** |
+| Reading 523K tokens | 832.7 s | **819.4 s (+1.6%)** |
+| Decode at 523K without drafting, tok/s | 17.93 | 17.94 |
+| Decode at 523K with drafting, list prompt, tok/s | 37.72 | 37.73 |
+| Decode at 523K with drafting, thinking prompt, tok/s | 26.76 | 26.77 |
+
+- Logits were bit-identical at all three depths, all 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+
 ## Prefill optimizations and output exactness
 
 `serve.sh` turns on every prefill optimization by default. Two of them were compared with the baseline text:
