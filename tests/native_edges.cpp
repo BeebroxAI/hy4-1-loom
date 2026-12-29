@@ -251,12 +251,22 @@ int main(int argc, char** argv) try {
                 for (Ptr p : {fullKeys,shortKeys}) check(hipMemsetAsync(p,0xff,want.size()*4,d.stream),"poison picks");
                 launch("hy4_ix_select_wide",1,512,{states,scoreTile,fullKeys},1,tile);
                 Dispatch screen{d.resolve("hy4_ix_screen"),2,1,256,Size::Pools2048,
-                                {states,val,val+2048,deepHalf,scoreTile},"screen",0,unsigned(tile)};
+                                {states,val,val+2048,deepHalf,scoreTile,bound},"screen",0,unsigned(tile)};
                 screen.launch(d.stream,first);
-                launch("hy4_ix_refine",1,512,{states,val,val+2048,deepFlat,scoreTile,bound},1,tile);
+                launch("hy4_ix_refine",1,512,{states,val,val+2048,deepFlat,scoreTile},1,tile);
                 launch("hy4_ix_select_c",1,512,{states,scoreTile,shortKeys},1,tile);
                 download(fullKeys,want); download(shortKeys,have);
                 require(want==have,"screened picks differ");
+                // Decode and draft checks launch fewer rows than the screen's groups of eight.
+                for (int few : {1,2,6,8}) {
+                    check(hipMemsetAsync(shortKeys,0xff,have.size()*4,d.stream),"poison picks");
+                    screen.rows = unsigned(few);
+                    screen.launch(d.stream,first);
+                    launch("hy4_ix_refine",1,512,{states,val,val+2048,deepFlat,scoreTile},1,few);
+                    launch("hy4_ix_select_c",1,512,{states,scoreTile,shortKeys},1,few);
+                    download(shortKeys,have);
+                    require(std::equal(have.begin(),have.begin()+few*2049,want.begin()),"screened picks differ on few rows");
+                }
                 std::cout << "Screened index picks ok" << std::endl;
                 four.launch(d.stream,first);
             }

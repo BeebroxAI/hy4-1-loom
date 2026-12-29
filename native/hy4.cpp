@@ -248,6 +248,9 @@ class Decoder {
         const size_t at = envSize("HY4_NATIVE_IX_SCREEN");
         return unsigned(at && capacity <= 524288 ? std::max<size_t>(at, 8192) : 0);
     }();
+    // One to 15 rows (decode, draft checks, prompt tails) cost the screen as
+    // much as 16, so they switch later.
+    const unsigned screenFewFrom = screenFrom ? std::max(screenFrom, 98304u) : 0;
     const bool sparseWmma = std::getenv("HY4_NATIVE_SPARSE_WMMA") && std::string_view(std::getenv("HY4_NATIVE_SPARSE_WMMA")) == "1";
     // Bit-exact prefill kernels, one bit per session bank so a single
     // process can compare both plans on the same weights.
@@ -393,7 +396,25 @@ class Decoder {
         op("hy4_engram_mix", 4, 512, {x, up, f("engram_kv_b", 15360), f("engram_gate", 12288),
             f("engram_pre_gamma", 3072), f("engram_hc_scale", 12288), rows});
     }
-    void index(Layer& l, bool select) {
+    // Deep contexts: approximate scores for all pools, then exact ones for
+    // every pool that can make the cut. Args are those of hy4_ix_score.
+    void screen(Plan& dest, Dispatch& score, unsigned slot, unsigned rows, unsigned from) {
+        const auto& a = score.args;
+        dest.ops.push_back({gpu.resolve("hy4_ix_screen"), 2, 1, 256, Size::Pools2048,
+                            {a[0],a[1],a[2],a[5],a[4],a[7]}, "hy4_ix_screen", slot, rows, from});
+        dest.ops.push_back({gpu.resolve("hy4_ix_refine"), 1, 1, 512, Size::Fixed,
+                            {a[0],a[1],a[2],a[6],a[4]}, "hy4_ix_refine", slot, rows, from});
+        score.until = from;
+    }
+    void screenedSelect(Plan& dest, Dispatch& select, unsigned from) {
+        Dispatch list = select;
+        list.name = "hy4_ix_select_c";
+        list.fn = gpu.resolve(list.name);
+        list.from = from;
+        select.until = from;
+        dest.ops.push_back(std::move(list));
+    }
+    void index(Layer& l, bool select, bool tiled) {
         op("ix_pair", 64, 128, {ixK, f("indexer.k_norm", 128), f("indexer_compressor_value", 128 * 128),
                                f("indexer_compressor_gate", 128 * 128), ixVal, ixGate});
         op("hy4_ix_pool", 1, 128, {input, ixVal, ixGate, f("indexer_compressor_ape", 512),
@@ -406,6 +427,15 @@ class Decoder {
         op("hy4_ix_score", 1, 32, {input, ixQ, ixProj, l.pooled, scores, l.half, l.flat,
             f("indexer_compressor_norm", 128)}, 1, Size::Pools);
         op("hy4_ix_select", 1, 512, {input, scores, l.picks});
+        if (tiled || !screenFewFrom || !ixTiles) return;
+        Dispatch pick = std::move(plan->ops.back());
+        plan->ops.pop_back();
+        Dispatch score = std::move(plan->ops.back());
+        plan->ops.pop_back();
+        screen(*plan, score, 0, 1, screenFewFrom);
+        plan->ops.push_back(std::move(score));
+        screenedSelect(*plan, pick, screenFewFrom);
+        plan->ops.push_back(std::move(pick));
     }
     void attention(Layer& l, int h, bool select, bool fused, bool tiled) {
         mix("attn", x, l.pooled != nullptr);
@@ -429,7 +459,7 @@ class Decoder {
         }
         mv("attn_k_b", 192, 512, absorbed, h, !tiled);
         if (tiled) op("store" + suffix, 1, 256, {kv, kvNorm, l.cache, input});
-        if (l.pooled) index(l, select);
+        if (l.pooled) index(l, select, tiled);
         Ptr sinks = f("attn_sinks", h);
         Ptr selected = select && l.pooled ? l.picks : keys;
         if (fused) {
@@ -527,7 +557,7 @@ class Decoder {
                     l.pooled = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float) +
                                          (envSize("HY4_POOL_PAD_KB") << 10));
                     // The same pool with each entry contiguous, in FP16 and FP32.
-                    l.half = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * 2);
+                    l.half = gpu.alloc(size_t((capacity + 7 + 127) / 128) * 32 * 128 * 2);  // screening rounds up to 8 rows
                     l.flat = gpu.alloc(size_t((capacity + 127) / 128) * 32 * 128 * sizeof(float));
                 }
             }
@@ -582,16 +612,7 @@ class Decoder {
                         if (auto it = strides.find(arg); it != strides.end())
                             arg = static_cast<char*>(arg) + slot * it->second;
                     }
-                    if (screenFrom) {
-                        // Deep contexts: approximate scores for all pools, then
-                        // exact ones for every pool that can make the cut.
-                        const auto a = cmd.args;
-                        dest.ops.push_back({gpu.resolve("hy4_ix_screen"), 2, 1, 256, Size::Pools2048,
-                                            {a[0],a[1],a[2],a[5],a[4]}, "hy4_ix_screen", slot, rows, screenFrom});
-                        dest.ops.push_back({gpu.resolve("hy4_ix_refine"), 1, 1, 512, Size::Fixed,
-                                            {a[0],a[1],a[2],a[6],a[4],a[7]}, "hy4_ix_refine", slot, rows, screenFrom});
-                        cmd.until = screenFrom;
-                    }
+                    if (screenFrom) screen(dest, cmd, slot, rows, screenFrom);
                     dest.ops.push_back(std::move(cmd));
                     continue;
                 }
@@ -607,21 +628,16 @@ class Decoder {
                     cmd.fn = gpu.resolve(cmd.name);
                     cmd.rows = rows;
                 }
-                const bool screened = screenFrom && ixTiles && !verify && rows == attentionRows && cmd.name.starts_with("hy4_ix_select");
+                // Joint checks of two sessions have two positions and keep the full scoring.
+                const unsigned screenAt = split || !ixTiles ? 0 : !verify && rows == attentionRows ? screenFrom : screenFewFrom;
                 cmd.slot = slot;
                 for (auto& arg : cmd.args) {
                     if (arg == logits) { arg = row(logits, slot); continue; }
                     if (auto it = strides.find(arg); it != strides.end())
                         arg = static_cast<char*>(arg) + slot * it->second;
                 }
-                if (screened) {
-                    Dispatch list = cmd;
-                    list.name = "hy4_ix_select_c";
-                    list.fn = gpu.resolve(list.name);
-                    list.from = screenFrom;
-                    cmd.until = screenFrom;
-                    dest.ops.push_back(std::move(list));
-                }
+                if (screenAt && cmd.name.starts_with("hy4_ix_score")) screen(dest, cmd, slot, rows, screenAt);
+                if (screenAt && cmd.name.starts_with("hy4_ix_select")) screenedSelect(dest, cmd, screenAt);
                 dest.ops.push_back(std::move(cmd));
             }
         };

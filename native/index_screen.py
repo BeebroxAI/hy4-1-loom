@@ -1,10 +1,11 @@
 """Sparse-index selection for deep contexts: screen all pools with FP16 matrix products, score the survivors exactly.
 
-hy4_ix_screen   grid (rows/8, pools/2048): approximate scores for 8 rows by 16 heads, as sort keys.
+hy4_ix_screen   grid (ceil(rows/8), pools/2048): approximate scores for 8 rows by 16 heads, as 16-bit histogram bins.
+                It also derives the row bound S below. Unused rows of the last group are scored and ignored.
 hy4_ix_refine   one workgroup per row. Every pool that could still be in the top 511 gets its exact score.
     S = scale * P * sum_h |w_h| (|q_h| + 0.01) bounds every |score|, where P = sqrt(128) max|norm| bounds a pool's
     length: a pool is an RMS-normalised vector times norm, then rotated. FP16 inputs move a score by at most
-    B = 1.06/1024 S; the 0.01 covers FP16 denormals, and a query too long for FP16 keeps every pool.
+    B = 1.06/1024 S; the 0.01 covers FP16 denormals, and a query too long for FP16 puts every pool in bin 0, so all are kept.
     Head products are clamped at zero, so scores lie between -(negative-weight part of S) and M, its positive-weight
     part: a range of width S. Histogram (M - approx) * 8192/S. If the 511th largest approx is in bin c, every true
     pick is in a bin <= c+18: 2B is 17 bins, plus one for the bin width. Ties are safe, a dropped pool is strictly
@@ -22,6 +23,7 @@ import indexer as ix
 import ix_select
 
 ROWS, HEADS = 8, 16
+BATCH = 16                         # rows per launch
 PAD = 136                          # 8 unused values per query row avoid LDS bank conflicts
 BINS, REACH, HALF = 8192, 18, 131072
 
@@ -30,12 +32,12 @@ def screen(steps=8, waves=8):
     P = print
     qbytes = ROWS*HEADS*PAD*2
     P(f'''kernel.def export("hy4_ix_screen") @hy4_ix_screen() {{
-  %gx = index.constant 2 : index
-  %gy = index.constant {8192//(waves*steps)} : index
+  %gx = index.constant {BATCH//ROWS} : index
+  %gy = index.constant {4096//(waves*steps)} : index
   %one = index.constant 1 : index
   %threads = index.constant {waves*32} : index
   kernel.launch.config workgroups(%gx, %gy, %one) workgroup_size(%threads, %one, %one) : index
-}} launch(%state: buffer, %q: buffer, %proj: buffer, %pooled: buffer, %score: buffer) {{
+}} launch(%state: buffer, %q: buffer, %proj: buffer, %pooled: buffer, %score: buffer, %norm: buffer) {{
   %off = index.constant 0 : offset
   %bx = kernel.workgroup.id<x> : index
   %by = kernel.workgroup.id<y> : index
@@ -48,16 +50,16 @@ def screen(steps=8, waves=8):
   %sub = index.rem %lane, %c16 : index
   %parity = index.div %lane, %c16 : index
   %kv = buffer.view %pooled[%off] : buffer -> view<{ix.HALF_POOL}>
-  %bytes = index.constant {qbytes+ROWS*HEADS*4} : offset
+  %bytes = index.constant {qbytes+ROWS*HEADS*4+ROWS*8} : offset
   %lds = buffer.alloca<workgroup> align(16) %bytes : buffer
   %ql = buffer.view %lds[%off] : buffer -> view<{ROWS*HEADS}x{PAD}xf16>
   %woff = index.constant {qbytes} : offset
   %wl = buffer.view %lds[%woff] : buffer -> view<{ROWS*HEADS}xf32>
+  %boff = index.constant {qbytes+ROWS*HEADS*4} : offset
+  %bl = buffer.view %lds[%boff] : buffer -> view<{ROWS}x2xf32>
+  %nvw = buffer.view %norm[%off] : buffer -> view<128xf32>
   %scale = scalar.constant 0.022097086533904076 : f32
   %zero = scalar.constant 0.0 : f32
-  %z = scalar.constant 0 : i32
-  %all = scalar.constant -1 : i32
-  %sign = scalar.constant -2147483648 : i32
   %qpitch = index.constant 131072 : offset
   %spitch = index.constant 6464 : offset
   %opitch = index.constant 1048576 : offset''')
@@ -67,13 +69,16 @@ def screen(steps=8, waves=8):
   %oo{r} = index.scale %row{r}, %opitch : index, offset -> offset
   %qv{r} = buffer.view %q[%qo{r}] : buffer -> view<2048xf32>
   %pv{r} = buffer.view %proj[%qo{r}] : buffer -> view<16xf32>
-  %ov{r} = buffer.view %score[%oo{r}] : buffer -> view<{ix.SCORE}>''')
-    # Positions rise by one per row, so the last row has the most pools.
-    P(f'''  %so = index.scale %row{ROWS-1}, %spitch : index, offset -> offset
+  %ov{r} = buffer.view %score[%oo{r}] : buffer -> view<{HALF}xi16>''')
+    # Positions rise by one per row. Short passes leave the last rows unused, so count from the first one.
+    P(f'''  %so = index.scale %rowbase, %spitch : index, offset -> offset
   %sv = buffer.view %state[%so] : buffer -> view<2xi32>
   %pi = view.load %sv[0] : view<2xi32> -> i32
-  %pr = index.cast %pi : i32 to index
-  %p = index.assume %pr [range(%pr, 2044, 1048575)] : index
+  %pr0 = index.cast %pi : i32 to index
+  %pr1 = index.add %pr0, %c{ROWS-1} : index
+  %pcap = index.constant 524287 : index
+  %pr = index.min %pr1, %pcap : index
+  %p = index.assume %pr [range(%pr, 2044, 524287)] : index
   %count = index.div %p, %c4 : index
   %lastpool = index.sub %count, %c1 : index
   %end = index.div %lastpool, %c32 : index''')
@@ -99,7 +104,10 @@ def screen(steps=8, waves=8):
     %wb{r} = index.constant {r*HEADS} : index
     %wi{r} = index.add %wb{r}, %wa{r} : index
     view.store %ws{r}, %wl[%wi{r}] : f32, view<{ROWS*HEADS}xf32>''')
+    edges = '\n'.join(f'  %top{r} = view.load %bl[{r}, 0] : view<{ROWS}x2xf32> -> f32\n  %inv{r} = view.load %bl[{r}, 1] : view<{ROWS}x2xf32> -> f32' for r in range(ROWS))
     P(f'''  }}
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+{bound()}
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %zv = vector.splatf 0.0 : vector<8xf32>
   %init = vector.fragment<init> %zv shape [%c16, %c16] : vector<8xf32>
@@ -109,12 +117,14 @@ def screen(steps=8, waves=8):
   %xor = scalar.constant 16 : i32
   %wsize = scalar.constant 32 : i32
   %high = index.cmp uge, %lane, %c16 : index
+  %lastbin = scalar.constant {float(BINS-1)} : f32
+{edges}
   scf.for %s = [%c0 to %c{steps} step %c1] {{
     %sw = index.madd %s, %c{waves}, %wave : index
     %tile = index.add %first, %sw : index
     %live = index.cmp ule, %tile, %end : index
     scf.if %live {{
-      %tl = index.assume %tile [range(%tile, 0, 8191)] : index
+      %tl = index.assume %tile [range(%tile, 0, 4095)] : index
       %base = index.mul %tl, %c32 : index
       %slot = index.add %base, %lane : index''')
     for m in range(2):
@@ -146,26 +156,86 @@ def screen(steps=8, waves=8):
       %give{r} = scf.select %high, {sums[0]}, {sums[1]} : f32
       %mate{r}, %ok{r} = kernel.subgroup.shuffle<xor> %give{r}, %xor, %wsize : f32, i32, i32
       %sc{r} = scalar.addf %mine{r}, %mate{r} : f32
-      %bits{r} = scalar.bitcast %sc{r} : f32 to i32
-      %neg{r} = scalar.cmpi slt, %bits{r}, %z : i32
-      %mask{r} = scf.select %neg{r}, %all, %sign : i32
-      %key{r} = scalar.xori %bits{r}, %mask{r} : i32
-      view.store %key{r}, %ov{r}[%slot] : i32, view<{ix.SCORE}>''')
+      %d{r} = scalar.subf %top{r}, %sc{r} : f32
+      %x{r} = scalar.mulf %d{r}, %inv{r} : f32
+      %xa{r} = scalar.maxnumf %x{r}, %zero : f32
+      %xb{r} = scalar.minnumf %xa{r}, %lastbin : f32
+      %xi{r} = scalar.fptoui %xb{r} : f32 to i32
+      %bin{r} = scalar.trunci %xi{r} : i32 to i16
+      view.store %bin{r}, %ov{r}[%slot] : i16, view<{HALF}xi16>''')
     P('    }\n  }')
     ix.end()
+
+
+def bound():
+    """Wave r: bound S and largest score M of row r, stored as (M, BINS/S). An FP16 overflow puts every pool in bin 0."""
+    out = ['  %rowi = index.assume %wave [range(%wave, 0, 7)] : index', '  %rb = index.mul %rowi, %c16 : index',
+           '  %rh = index.add %rb, %sub : index', '  %c64p = index.mul %parity, %c64 : index']
+    prev = '%zero'
+    for k in range(4):
+        out.append(f'''  %bk{k}o = index.constant {16*k} : index
+  %bk{k} = index.add %c64p, %bk{k}o : index
+  %bq{k} = vector.load %ql[%rh, %bk{k}] : view<{ROWS*HEADS}x{PAD}xf16> -> vector<16xf16>''')
+        for i in range(16):
+            out.append(f'''  %be{k}_{i} = vector.extract %bq{k}[{i}] : vector<16xf16> -> f16
+  %bx{k}_{i} = scalar.extf %be{k}_{i} : f16 to f32
+  %bs{k}_{i} = scalar.fmaf %bx{k}_{i}, %bx{k}_{i}, {prev} : f32''')
+            prev = f'%bs{k}_{i}'
+    out.append(f'''  %bxor = scalar.constant 16 : i32
+  %bsize = scalar.constant 32 : i32
+  %bmate, %bok = kernel.subgroup.shuffle<xor> {prev}, %bxor, %bsize : f32, i32, i32
+  %bqsum = scalar.addf {prev}, %bmate : f32
+  %bn0 = scalar.sqrtf %bqsum : f32
+  %bgrow = scalar.constant 1.002 : f32
+  %bpad = scalar.constant 0.01 : f32
+  %bqn = scalar.fmaf %bn0, %bgrow, %bpad : f32
+  %bw = view.load %wl[%rh] : view<{ROWS*HEADS}xf32> -> f32
+  %bwa = scalar.absf %bw : f32
+  %bwp = scalar.maxnumf %bw, %zero : f32
+  %blow = index.cmp eq, %parity, %c0 : index
+  %bpa0 = scalar.mulf %bwa, %bqn : f32
+  %bpp0 = scalar.mulf %bwp, %bqn : f32
+  %bpa = scf.select %blow, %bpa0, %zero : f32
+  %bpp = scf.select %blow, %bpp0, %zero : f32
+  %bsa = kernel.subgroup.reduce<addf> %bpa : f32
+  %bsp = kernel.subgroup.reduce<addf> %bpp : f32''')
+    prev = None
+    for j in range(4):
+        out.append(f'''  %bno{j} = index.constant {32*j} : index
+  %bni{j} = index.add %lane, %bno{j} : index
+  %bnv{j} = view.load %nvw[%bni{j}] : view<128xf32> -> f32
+  %bna{j} = scalar.absf %bnv{j} : f32''')
+        if prev: out.append(f'  %bnm{j} = scalar.maxnumf %bna{j}, {prev} : f32')
+        prev = f'%bnm{j}' if prev else f'%bna{j}'
+    # sqrt(128) max|norm|: the 1/sqrt(2048) of the score is already in the stored weights.
+    out.append(f'''  %bnm = kernel.subgroup.reduce<maxnumf> {prev} : f32
+  %blen = scalar.constant 11.3146 : f32
+  %bns = scalar.mulf %bnm, %blen : f32
+  %bs0 = scalar.mulf %bsa, %bns : f32
+  %bm0 = scalar.mulf %bsp, %bns : f32
+  %btiny = scalar.constant 1.0e-30 : f32
+  %bS = scalar.maxnumf %bs0, %btiny : f32
+  %bbins = scalar.constant {float(BINS)} : f32
+  %binv = scalar.divf %bbins, %bS : f32
+  %blead = index.cmp eq, %lane, %c0 : index
+  scf.if %blead {{
+    view.store %bm0, %bl[%rowi, 0] : f32, view<{ROWS}x2xf32>
+    view.store %binv, %bl[%rowi, 1] : f32, view<{ROWS}x2xf32>
+  }}''')
+    return '\n'.join(out)
 
 
 def refine():
     P = print
     P('''kernel.def export("hy4_ix_refine") @hy4_ix_refine() {
   %one = index.constant 1 : index
-  %rows = index.constant 16 : index
+  %rows = index.constant @BATCH@ : index
   %threads = index.constant 512 : index
   kernel.launch.config workgroups(%one, %one, %rows) workgroup_size(%threads, %one, %one) : index
-} launch(%state: buffer, %q: buffer, %proj: buffer, %pooled: buffer, %score: buffer, %norm: buffer) {
+} launch(%state: buffer, %q: buffer, %proj: buffer, %pooled: buffer, %score: buffer) {
   %off = index.constant 0 : offset
   %z = kernel.workgroup.id<z> : index
-  %t = kernel.workitem.id<x> : index''')
+  %t = kernel.workitem.id<x> : index'''.replace('@BATCH@', str(BATCH)))
     for n in (0, 1, 2, 3, 4, 16, 32, 64, 96, 128, 511, 512): P(f'  %c{n} = index.constant {n} : index')
     P(f'''  %pitch = index.constant 131072 : offset
   %po = index.scale %z, %pitch : index, offset -> offset
@@ -176,10 +246,10 @@ def refine():
   %sv = buffer.view %state[%so] : buffer -> view<2xi32>
   %qv = buffer.view %q[%po] : buffer -> view<16x128xf32>
   %wv = buffer.view %proj[%po] : buffer -> view<16xf32>
-  %nvw = buffer.view %norm[%off] : buffer -> view<128xf32>
+  %pairs = buffer.view %score[%oo] : buffer -> view<{HALF//2}xi32>
   %kv = buffer.view %pooled[%off] : buffer -> view<{ix.FLAT_POOL}>
   %out = buffer.view %score[%oo] : buffer -> view<{ix.SCORE}>
-  %bytes = index.constant {BINS*4+16384} : offset
+  %bytes = index.constant {BINS*4+18432} : offset
   %lds = buffer.alloca<workgroup> align(16) %bytes : buffer
   %hist = buffer.view %lds[%off] : buffer -> view<{BINS}xi32>
   %pos = view.load %sv[0] : view<2xi32> -> i32
@@ -187,62 +257,17 @@ def refine():
   %p = index.assume %raw [range(%raw, 2044, 524287)] : index
   %nv = index.div %p, %c4 : index
   %zi = scalar.constant 0 : i32
+  %low16 = scalar.constant 65535 : i32
+  %s16 = scalar.constant 16 : i32
+  %nv1 = index.add %nv, %c1 : index
+  %np0 = index.div %nv1, %c2 : index
+  %npairs = index.assume %np0 [range(%np0, 256, 65536)] : index
+  %lastpair = index.sub %npairs, %c1 : index
   %onei = scalar.constant 1 : i32
   %zero = scalar.constant 0.0 : f32
   %all = scalar.constant -1 : i32
   %sign = scalar.constant -2147483648 : i32
-  %scale = scalar.constant 0.022097086533904076 : f32
-  %lane = index.rem %t, %c32 : index
-  %wave0 = index.div %t, %c32 : index
-  %wave = index.assume %wave0 [range(%wave0, 0, 15)] : index
-  %first = index.cmp eq, %lane, %c0 : index''')
-    # Row bound S: wave h sums head h's squared query, 4 values per lane.
-    prev = '%zero'
-    for j, o in enumerate((0, 32, 64, 96)):
-        P(f'''  %qi{j} = index.add %lane, %c{o} : index
-  %qx{j} = view.load %qv[%wave, %qi{j}] : view<16x128xf32> -> f32
-  %qq{j} = scalar.fmaf %qx{j}, %qx{j}, {prev} : f32''')
-        prev = f'%qq{j}'
-    P(f'''  %q2 = kernel.subgroup.reduce<addf> {prev} : f32
-  %qn0 = scalar.sqrtf %q2 : f32
-  %qpad = scalar.constant 0.01 : f32
-  %qn = scalar.addf %qn0, %qpad : f32
-  %qmax = kernel.workgroup.reduce<maxnumf> %qn0 : f32
-  %f16max = scalar.constant 65000.0 : f32
-  %fits16 = scalar.cmpf olt, %qmax, %f16max : f32
-  %wh = view.load %wv[%wave] : view<16xf32> -> f32
-  %wa = scalar.absf %wh : f32
-  %wq = scalar.mulf %wa, %qn : f32
-  %part = scf.select %first, %wq, %zero : f32
-  %sum = kernel.workgroup.reduce<addf> %part : f32
-  %wp = scalar.maxnumf %wh, %zero : f32
-  %wpq = scalar.mulf %wp, %qn : f32
-  %ppart = scf.select %first, %wpq, %zero : f32
-  %psum = kernel.workgroup.reduce<addf> %ppart : f32
-  %nidx = index.rem %t, %c128 : index
-  %nw = view.load %nvw[%nidx] : view<128xf32> -> f32
-  %na = scalar.absf %nw : f32
-  %nm = kernel.workgroup.reduce<maxnumf> %na : f32
-  %len = scalar.constant 0.25002 : f32
-  %ns = scalar.mulf %nm, %len : f32
-  %s0 = scalar.mulf %sum, %ns : f32
-  %smax = scalar.mulf %psum, %ns : f32
-  %tiny = scalar.constant 1.0e-30 : f32
-  %S = scalar.maxnumf %s0, %tiny : f32
-  %bins = scalar.constant {float(BINS)} : f32
-  %inv = scalar.divf %bins, %S : f32
-  %lastbin = scalar.constant {float(BINS-1)} : f32''')
-    def binof(tag, idx, ind):
-        P(f'''{ind}%k{tag} = view.load %out[{idx}] : view<{ix.SCORE}> -> i32
-{ind}%kn{tag} = scalar.cmpi slt, %k{tag}, %zi : i32
-{ind}%km{tag} = scf.select %kn{tag}, %sign, %all : i32
-{ind}%kb{tag} = scalar.xori %k{tag}, %km{tag} : i32
-{ind}%f{tag} = scalar.bitcast %kb{tag} : i32 to f32
-{ind}%d{tag} = scalar.subf %smax, %f{tag} : f32
-{ind}%x{tag} = scalar.mulf %d{tag}, %inv : f32
-{ind}%xa{tag} = scalar.maxnumf %x{tag}, %zero : f32
-{ind}%xb{tag} = scalar.minnumf %xa{tag}, %lastbin : f32
-{ind}%b{tag} = scalar.fptoui %xb{tag} : f32 to i32''')
+  %scale = scalar.constant 0.022097086533904076 : f32''')
     per = BINS//512
     P(f'  %cper = index.constant {per} : index\n  %base = index.mul %t, %cper : index')
     for u in range(per):
@@ -250,12 +275,22 @@ def refine():
   %hi{u} = index.add %base, %cu{u} : index
   view.store %zi, %hist[%hi{u}] : i32, view<{BINS}xi32>''')
     P('''  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  scf.for %j0 = [%t to %nv step %c512] {
-    %j = index.assume %j0 [range(%j0, 0, 131071)] : index''')
-    binof('h', '%j', '    ')
-    P(f'''    %bi = index.cast %bh : i32 to index
-    %bin = index.assume %bi [range(%bi, 0, {BINS-1})] : index
-    %old = view.atomic.rmw<addi> %onei, %hist[%bin] {{ordering = relaxed, scope = workgroup}} : i32, view<{BINS}xi32> -> i32
+  scf.for %j0 = [%t to %npairs step %c512] {
+    %j = index.assume %j0 [range(%j0, 0, 65535)] : index
+    %two = view.load %pairs[%j] : view<65536xi32> -> i32
+    %blo = scalar.andi %two, %low16 : i32
+    %bhi = scalar.shrui %two, %s16 : i32
+    %bi0 = index.cast %blo : i32 to index
+    %bi1 = index.cast %bhi : i32 to index''')
+    P(f'''    %bin0 = index.assume %bi0 [range(%bi0, 0, {BINS-1})] : index
+    %old0 = view.atomic.rmw<addi> %onei, %hist[%bin0] {{ordering = relaxed, scope = workgroup}} : i32, view<{BINS}xi32> -> i32
+    %pj = index.mul %j, %c2 : index
+    %pj1 = index.add %pj, %c1 : index
+    %both = index.cmp ult, %pj1, %nv : index
+    scf.if %both {{
+      %bin1 = index.assume %bi1 [range(%bi1, 0, {BINS-1})] : index
+      %old1 = view.atomic.rmw<addi> %onei, %hist[%bin1] {{ordering = relaxed, scope = workgroup}} : i32, view<{BINS}xi32> -> i32
+    }}
   }}
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)''')
     tot = '%zi'
@@ -275,37 +310,51 @@ def refine():
         best = f'%best{u}'
     P(f'''  %cross = kernel.workgroup.reduce<minui> {best} : i32
   %reach = scalar.constant {REACH} : i32
-  %limit0 = scalar.addi %cross, %reach : i32
-  %limit = scf.select %fits16, %limit0, %none : i32
+  %limit = scalar.addi %cross, %reach : i32
   %c16383 = index.constant 16383 : index
   %c16384 = index.constant 16384 : index
   %c5 = index.constant 5 : index
   %wbytes = index.constant {BINS*4} : offset
-  %words = buffer.view %lds[%wbytes] : buffer -> view<512x8xi32>
+  %words = buffer.view %lds[%wbytes] : buffer -> view<512x9xi32>
   %round = index.add %nv, %c16383 : index
   %nw32 = index.div %round, %c16384 : index
-  %nwords = index.assume %nw32 [range(%nw32, 1, 8)] : index
+  %nweven = index.div %nw32, %c2 : index
+  %nwtwice = index.mul %nweven, %c2 : index
+  %nwodd = index.add %nwtwice, %c1 : index
+  %nwords = index.assume %nwodd [range(%nwodd, 1, 9)] : index
   %span = index.mul %nwords, %c32 : index
   %start = index.mul %t, %span : index
   %lastpool = index.sub %nv, %c1 : index
   %mine = scf.for %w0 = [%c0 to %nwords step %c1](%n = %zi : i32) -> (i32) {{
-    %w = index.assume %w0 [range(%w0, 0, 7)] : index
+    %w = index.assume %w0 [range(%w0, 0, 8)] : index
     %wfirst = index.madd %w, %c32, %start : index
-    %word = scf.for %a0 = [%c0 to %c32 step %c1](%bitsin = %zi : i32) -> (i32) {{
-      %a1 = index.add %wfirst, %a0 : index
-      %alive = index.cmp ult, %a1, %nv : index
-      %a2 = index.min %a1, %lastpool : index
-      %a = index.assume %a2 [range(%a2, 0, 131071)] : index''')
-    binof('c', '%a', '      ')
-    P(f'''      %inb = scalar.cmpi ule, %bc, %limit : i32
-      %in = scalar.andi %inb, %alive : i1
-      %sh = index.cast %a0 : index to i32
-      %one_at = scalar.shli %onei, %sh : i32
-      %bit = scf.select %in, %one_at, %zi : i32
-      %bitsout = scalar.ori %bitsin, %bit : i32
+    %word = scf.for %a0 = [%c0 to %c16 step %c1](%bitsin = %zi : i32) -> (i32) {{
+      %a2x = index.mul %a0, %c2 : index
+      %a1 = index.add %wfirst, %a2x : index
+      %a1b = index.add %a1, %c1 : index
+      %alive0 = index.cmp ult, %a1, %nv : index
+      %alive1 = index.cmp ult, %a1b, %nv : index
+      %ap0 = index.div %a1, %c2 : index
+      %ap1 = index.min %ap0, %lastpair : index
+      %ap = index.assume %ap1 [range(%ap1, 0, 65535)] : index
+      %two2 = view.load %pairs[%ap] : view<65536xi32> -> i32
+      %lo2 = scalar.andi %two2, %low16 : i32
+      %hi2 = scalar.shrui %two2, %s16 : i32
+      %in0b = scalar.cmpi ule, %lo2, %limit : i32
+      %in1b = scalar.cmpi ule, %hi2, %limit : i32
+      %in0 = scalar.andi %in0b, %alive0 : i1
+      %in1 = scalar.andi %in1b, %alive1 : i1
+      %sh = index.cast %a2x : index to i32
+      %twoi = scalar.constant 2 : i32
+      %at0 = scalar.shli %onei, %sh : i32
+      %at1 = scalar.shli %twoi, %sh : i32
+      %bit0 = scf.select %in0, %at0, %zi : i32
+      %bit1 = scf.select %in1, %at1, %zi : i32
+      %bitsa = scalar.ori %bitsin, %bit0 : i32
+      %bitsout = scalar.ori %bitsa, %bit1 : i32
       scf.yield %bitsout : i32
     }}
-    view.store %word, %words[%t, %w] : i32, view<512x8xi32>
+    view.store %word, %words[%t, %w] : i32, view<512x9xi32>
     %pc = scalar.ctpopi %word : i32
     %nn = scalar.addi %n, %pc : i32
     scf.yield %nn : i32
@@ -314,8 +363,8 @@ def refine():
   %count = kernel.workgroup.reduce<addi> %mine : i32
   %most = kernel.subgroup.reduce<maxsi> %mine : i32
   %mosti = index.cast %most : i32 to index
-  %steps = index.assume %mosti [range(%mosti, 0, 256)] : index
-  %w_init = view.load %words[%t, %c0] : view<512x8xi32> -> i32
+  %steps = index.assume %mosti [range(%mosti, 0, 288)] : index
+  %w_init = view.load %words[%t, %c0] : view<512x9xi32> -> i32
   %f1, %f2 = scf.for %e0 = [%c0 to %steps step %c1](%cur = %w_init : i32, %wat = %zi : i32) -> (i32, i32) {{
     %ei = index.cast %e0 : index to i32
     %have = scalar.cmpi slt, %ei, %mine : i32
@@ -326,15 +375,15 @@ def refine():
       }} do(%cw2: i32, %ww2: i32) {{
         %wi2 = scalar.addi %ww2, %onei : i32
         %wx = index.cast %wi2 : i32 to index
-        %wy = index.assume %wx [range(%wx, 0, 7)] : index
-        %wl = view.load %words[%t, %wy] : view<512x8xi32> -> i32
+        %wy = index.assume %wx [range(%wx, 0, 8)] : index
+        %wl = view.load %words[%t, %wy] : view<512x9xi32> -> i32
         scf.yield %wl, %wi2 : i32, i32
       }}
       %tz = scalar.cttzi %c_nz : i32
       %less = scalar.subi %c_nz, %onei : i32
       %rest = scalar.andi %c_nz, %less : i32
       %wzi = index.cast %w_nz : i32 to index
-      %wza = index.assume %wzi [range(%wzi, 0, 7)] : index
+      %wza = index.assume %wzi [range(%wzi, 0, 8)] : index
       %tzi = index.cast %tz : i32 to index
       %pbase = index.madd %wza, %c32, %start : index
       %pid = index.add %pbase, %tzi : index
