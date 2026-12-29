@@ -57,9 +57,11 @@ def main():
     parser.add_argument('--tokens', type=int, default=128)
     parser.add_argument('--context', type=int, default=524288)
     parser.add_argument('--spec', choices=('0', '1', 'lookup', 'auto'), default='0',
-                        help='plain, DFly2, suffix lookup, or suffix first then DFly2')
-    parser.add_argument('--dfly2-b6', type=Path, help='prepared AngelSlim B6 directory; defaults to five proposals')
-    parser.add_argument('--draft', type=int, choices=range(1, 6))
+                        help='plain, drafter, suffix lookup, or suffix first then drafter')
+    drafter = parser.add_mutually_exclusive_group()
+    drafter.add_argument('--dfly21', type=Path, help="directory with Hy4.1-flash's DFly2.1 shard as model.safetensors")
+    drafter.add_argument('--dfly2-b6', type=Path, help='prepared AngelSlim B6 directory for Hy4-flash')
+    parser.add_argument('--draft', type=int, choices=range(1, 8), help='up to 7 (B6: 5)')
     parser.add_argument('--draft-floor', type=float, default=0.6)
     parser.add_argument('--prefix-floor', type=float, default=0, help='minimum cumulative confidence of the draft prefix')
     parser.add_argument('--temperature', type=float, default=0)
@@ -69,10 +71,8 @@ def main():
     parser.add_argument('--min-p', type=float, default=0)
     parser.add_argument('--ids-only', action='store_true')
     args = parser.parse_args()
-    if args.dfly2_b6 and args.spec in ('0', 'lookup'):
-        parser.error('--dfly2-b6 requires --spec 1 or --spec auto')
-    if not args.dfly2_b6 and args.draft and args.draft > 3:
-        parser.error('depths above three require --dfly2-b6')
+    if bool(args.dfly21 or args.dfly2_b6) != (args.spec in ('1', 'auto')):
+        parser.error('--spec 1 and --spec auto need a drafter, and a drafter needs one of them')
     chat = Chat(args.pack)
     messages = json.load(sys.stdin) if args.prompt == '-' else [{'role': 'user', 'content': args.prompt}]
     ids = chat.encode(messages, args.reasoning)
@@ -85,10 +85,10 @@ def main():
     flags = ['--draft-floor', str(args.draft_floor), '--prefix-floor', str(args.prefix_floor)]
     if args.draft:
         flags.extend(['--draft', str(args.draft)])
-    if args.dfly2_b6:
+    if args.dfly21:
+        flags.extend(['--dfly21', args.dfly21])
+    elif args.dfly2_b6:
         flags.extend(['--dfly2-b6', args.dfly2_b6])
-    elif args.spec in ('1', 'auto'):
-        flags.append('--dfly2')
     with subprocess.Popen([exe, '--pack', args.pack, '--serve', '--max-context', str(args.context), *flags],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:

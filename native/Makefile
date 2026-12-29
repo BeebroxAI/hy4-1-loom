@@ -11,12 +11,12 @@ all: $(OUT)/hy4 $(OUT)/draft_vocab.txt $(UNITS:%=$(OUT)/%.hsaco)
 $(OUT):
 	mkdir -p $@
 
-$(OUT)/hy4: hy4.cpp device.hpp engram.hpp dfly_weights.hpp b6_weights.hpp sampling.hpp vision.hpp | $(OUT)
+$(OUT)/hy4: hy4.cpp device.hpp engram.hpp dfly_weights.hpp sampling.hpp vision.hpp | $(OUT)
 	$(CXX) -O3 -std=c++20 -pthread -Wall -Wextra -D__HIP_PLATFORM_AMD__=1 -isystem $(ROCM)/include $< -L$(ROCM)/lib -Wl,-rpath,$(ROCM)/lib -lamdhip64 -o $@
 
 $(OUT)/batch.loom $(OUT)/mix.loom $(OUT)/engram.loom $(OUT)/indexer.loom: dense.py
 $(OUT)/experts.loom: matrix.py dense.py
-$(OUT)/batch.loom: matrix.py qmatrix.py gen_direct2.py
+$(OUT)/batch.loom: matrix.py qmatrix.py gen_direct2.py draft_head.py dfly.py mix.py
 $(OUT)/mla.loom: swa_matrix.py fused_mla.py
 $(OUT)/mla.loom $(OUT)/dfly.loom $(OUT)/b6_moe.loom $(OUT)/b6_prefix.loom: mix.py dense.py
 $(OUT)/b6_prefix.loom: dfly.py

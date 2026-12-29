@@ -89,7 +89,64 @@ def confidence():
     k.finish()
 
 
+def low_rank():
+    # DFly2.1: scale the slot's 128 correction features, pack them for the
+    # output projection and read the confidence head over [hidden, features].
+    k = RowKernel('d21_low', 1, 128, low=128, gain=1, hidden='24x128', w='25x128', bias=1,
+                  prob=1, **mix.packed(1, 128))
+    low = k.fp('mulf', k.load('low', k.t), k.load('gain', 0))
+    dot = k.const(0.0, 'f32')
+    for j in range(24):
+        dot = k.fp('fmaf', k.load('hidden', j, k.t), k.load('w', j, k.t), dot)
+    total = k.block_sum(k.fp('fmaf', low, k.load('w', 24, k.t), dot))
+    prob = k.sigmoid(k.fp('addf', total, k.load('bias', 0)))
+    with k.when(k.expr(f'index.cmp eq, {k.t}, %zero : index')):
+        k.store(prob, 'prob', 0)
+    k.pack([(0, low)])
+    k.finish()
+
+
+def corrected_tiles(rows):
+    # Add the rank-128 update to one slot's base logits and keep the best row
+    # of each 512. A lane owns a whole row, so no sum crosses lanes.
+    tiles = rows // 512
+    k = RowKernel(f'd21_tiles_{rows}', tiles, 512, w=None, q=None, d=4, logits=f'{tiles}x512', values=tiles, slots=None)
+    k.view('q', '4x32', 'i8')
+    k.view('slots', tiles, 'i32')
+    codes, scales = f'view<{rows}x4x32xi8>', f'view<{rows}x4xf16>'
+    wc = k.expr(f'buffer.view %w[%off] : buffer -> {codes}')
+    wd = k.expr(f"buffer.view %w[{k.const(rows*128, 'offset')}] : buffer -> {scales}")
+    row = k.bound(k.expr(f'index.madd {k.b}, {k.const(512)}, {k.t} : index'), rows)
+    zero2 = k.expr('vector.splati 0 : vector<2xi32>')
+    score = k.load('logits', k.b, k.t)
+    for j in range(4):
+        at = k.const(j)
+        w = k.expr(f'vector.load {wc}[{row}, {at}, 0] : {codes} -> vector<32xi8>')
+        x = k.expr(f'vector.load %q_v[{at}, 0] : view<4x32xi8> -> vector<32xi8>')
+        half = k.expr(f'view.load {wd}[{row}, {at}] : {scales} -> f16')
+        acc = zero2
+        for i in range(4):
+            a = k.expr(f'vector.slice {w}[{8*i}] : vector<32xi8> -> vector<8xi8>')
+            b = k.expr(f'vector.slice {x}[{8*i}] : vector<32xi8> -> vector<8xi8>')
+            acc = k.expr(f'vector.dot4i<s8s8> {a}, {b}, {acc} : vector<8xi8>, vector<8xi8>, vector<2xi32>')
+        lo, hi = (k.expr(f'vector.extract {acc}[{i}] : vector<2xi32> -> i32') for i in (0, 1))
+        value = k.expr(f"scalar.sitofp {k.expr(f'scalar.addi {lo}, {hi} : i32')} : i32 to f32")
+        scale = k.expr(f'scalar.extf {half} : f16 to f32')
+        score = k.fp('fmaf', k.load('d', j), k.fp('mulf', scale, value), score)
+    peak = k.expr(f'kernel.workgroup.reduce<maxnumf> {score} : f32')
+    win = k.expr(f'scalar.cmpf oeq, {score}, {peak} : f32')
+    choice = k.expr(f"scf.select {win}, {k.expr(f'index.cast {row} : index to i32')}, {k.const(rows, 'i32')} : i32")
+    best = k.expr(f'kernel.workgroup.reduce<minsi> {choice} : i32')
+    with k.when(k.expr(f'index.cmp eq, {k.t}, %zero : index')):
+        k.store(peak, 'values', k.b)
+        k.store(best, 'slots', k.b)
+    k.finish()
+
+
 if __name__ == '__main__':
+    low_rank()
+    corrected_tiles(120832)
+    dense.qmv(3072, 128)
     residual()
     residual(fuse=True)
     norm()

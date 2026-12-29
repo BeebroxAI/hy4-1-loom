@@ -1,7 +1,7 @@
 #include "device.hpp"
 #include "engram.hpp"
 #include "dfly_weights.hpp"
-#include "b6_weights.hpp"
+#include "dfly_weights.hpp"
 #include "sampling.hpp"
 #include "vision.hpp"
 #include <bit>
@@ -18,7 +18,7 @@ inline size_t envSize(const char* name) {
     return v ? std::stoull(v) : 0;
 }constexpr int vocab = 120832;
 constexpr unsigned indexedLimit = 2048;
-constexpr int denseDepth = 3, maxDraft = 5, eos = 120025;
+constexpr int b6Depth = 5, maxDraft = 7, eos = 120025;
 struct Layer { Ptr cache{}, ring{}, pooled{}, picks{}, half{}, flat{}; };
 constexpr int batch = Engram::batch;
 static_assert(batch == 4096); // One complete SWA rewind span, excluding the live window.
@@ -129,7 +129,8 @@ class Decoder {
     struct DraftVocab {
         static constexpr int rows = 49152, recent = 4096;
         static constexpr size_t codes = 3072, scales = 128, table = 2048;
-        Ptr weight{}, device{};
+        static constexpr size_t rank = 128, rankScales = 8; // DFly2.1 output correction
+        Ptr weight{}, correction{}, device{};
         int* list{};
         std::vector<int> slot; // token to listed row, or -1
         int next = rows-recent;
@@ -159,6 +160,20 @@ class Decoder {
         std::memcpy(some.data()+s.rows*row, all.data()+vocab*row, s.table);
         s.weight = gpu.alloc(some.size());
         check(hipMemcpy(s.weight, some.data(), some.size(), hipMemcpyHostToDevice), "write draft head");
+        if (!b6) {
+            s.correction = gpu.alloc(s.rows*(s.rank+s.rankScales));
+            for (int i = 0; i < s.rows; ++i) listRow(s.correction, correctionHead(), i, s.list[i], s.rank, s.rankScales);
+            gpu.finish();
+        }
+    }
+    Ptr correctionHead() const { return weights.get("model.dfly_layers.logit_correction.out_proj.weight").data; }
+    // Both heads store all code rows, then all scale rows.
+    void listRow(Ptr dst, Ptr src, size_t at, size_t token, size_t codes, size_t scales) {
+        auto* to = static_cast<char*>(dst);
+        auto* from = static_cast<char*>(src);
+        check(hipMemcpyAsync(to+at*codes, from+token*codes, codes, hipMemcpyDeviceToDevice, gpu.stream), "list codes");
+        check(hipMemcpyAsync(to+shortHead.rows*codes+at*scales, from+vocab*codes+token*scales, scales,
+                             hipMemcpyDeviceToDevice, gpu.stream), "list scales");
     }
     // Called with the stream idle, so the mapped list has no reader. Newest
     // tokens first: a huge prompt cannot need more than the recent rows.
@@ -174,17 +189,15 @@ class Decoder {
         want(token);
         for (size_t i = history.size(); i > seen; --i) want(history[i-1]);
         seen = history.size();
-        auto* from = static_cast<char*>(weights.get("output.weight").data);
-        auto* to = static_cast<char*>(s.weight);
+        Ptr head = weights.get("output.weight").data;
         for (int t : fresh) {
             const size_t at = s.next;
             s.next = s.next+1 == s.rows ? s.rows-s.recent : s.next+1;
             s.slot[s.list[at]] = -1;
             s.list[at] = t;
             s.slot[t] = int(at);
-            check(hipMemcpyAsync(to+at*s.codes, from+t*s.codes, s.codes, hipMemcpyDeviceToDevice, gpu.stream), "list codes");
-            check(hipMemcpyAsync(to+s.rows*s.codes+at*s.scales, from+vocab*s.codes+t*s.scales, s.scales,
-                                 hipMemcpyDeviceToDevice, gpu.stream), "list scales");
+            listRow(s.weight, head, at, t, s.codes, s.scales);
+            if (s.correction) listRow(s.correction, correctionHead(), at, t, s.rank, s.rankScales);
         }
     }
     std::map<Ptr,Ptr> secondBank;
@@ -755,7 +768,7 @@ class Decoder {
                 const bool matrixExperts = width>=384;
                 // Three or more rows often pick the same expert: up to four
                 // jobs then share one read of its weights.
-                const char* sharing = wide ? "_group" : width >= 3 && width <= 6 ? "_quad" : "_pair";
+                const char* sharing = wide ? "_group" : width >= 3 && width <= 8 ? "_quad" : "_pair";
                 if (pairGate) {
                     string schedule = "b" + to_string(width) + (wide ? "_expert_bucket" : string("_expert") + sharing);
                     dest.ops.push_back({gpu.resolve(schedule), wide ? 512u : width*16, 1, wide ? std::min(width,1024u) : 32u,
@@ -866,8 +879,11 @@ class Decoder {
     }
     // Both drafters write only beyond the committed KV prefix. Verification
     // replaces the temporary rows in order before the target reads them.
-    void buildDraft(int width, Ptr lists, Ptr block) {
-        auto& program = draft[active][width-2];
+    // DFly2.1 proposes from the anchor row itself, so N proposals need N rows.
+    // The block is causal: a second row never changes the first proposal.
+    void buildDraft(int count, Ptr lists, Ptr block) {
+        const int width = b6 ? count+1 : std::max(count, 2);
+        auto& program = draft[active][count-1];
         plan = &program.work;
         const string top = b6 ? "model." : "model.dfly_layers.";
         const string layerBase = b6 ? "model.layers." : top;
@@ -884,7 +900,7 @@ class Decoder {
         // arithmetic as target verification, but independent Q, KV and gates.
         auto project = [&](const string& name, Ptr out) {
             const auto& t = weight(name);
-            string kernel = t.heads == 1 ? "qmv_" : "heads_";
+            string kernel = t.palette ? "pal_qmv_" : t.heads == 1 ? "qmv_" : "heads_";
             kernel += to_string(t.k) + "_" + to_string(t.n);
             if (t.heads != 1) kernel += "_" + to_string(t.heads);
             op("b" + to_string(width) + "_" + kernel, t.n*t.heads/(t.k == 192 ? 16 : t.k == 512 ? 8 : 4),
@@ -896,6 +912,8 @@ class Decoder {
         program.feature = plan->ops.size()-1;
         mv("eh_proj", 6144, 3072, delta);
         op("df_fuse", 12, 256, {x, delta, weights.get(prefix+"gate").data});
+        for (int s = 1; !b6 && s < std::min(width, 3); ++s)
+            op("df_fuse", 12, 256, {row(x,s), delta, weights.get(prefix+"gate"+to_string(s)).data});
         for (int i = 0; i < (b6 ? 3 : 5); ++i) {
             Layer& target = layers[(b6 ? 33 : 25)+4*i];
             prefix = layerBase + to_string(i) + ".";
@@ -967,7 +985,11 @@ class Decoder {
             }
             for (int s = 0; s < width; ++s) op("df_add", 12, 256, {row(x,s), row(delta,s)});
         }
-        if (b6) {
+        if (!b6) {
+            correctLogits(program, width, count);
+            return;
+        }
+        {
             // Reconstruct layer 41's exact accepted prefix, without any of
             // the six local keys. Slot zero is the correction anchor only.
             op("hy4_ix_extend", 9, 256, {row(input,batch-1), static_cast<char*>(input)+offsetof(Input,start), layers[41].picks, lists});
@@ -984,16 +1006,14 @@ class Decoder {
             prefix = top;
             Ptr state = s ? static_cast<char*>(row(input,s-1))+offsetof(Input,token) : input;
             op("df_embed", 24, 128, {token, state, up});
-            norm(row(x,s+1), b6 ? "norm" : "final_norm", delta);
+            norm(row(x,s+1), "norm", delta);
             prefix += "hidden_correction.";
             pair(delta, "hidden_norm", up, "embed_norm");
             // Single-row draft operations do not use WMMA projection scratch.
             mv("gate_proj", 6144, 3072, matrixW);
             mv("up_proj", 6144, 3072, matrixX);
-            if (b6) {
-                correctAttention(s+1, lists, block);
-                prefix = top + "hidden_correction.";
-            }
+            correctAttention(s+1, lists, block);
+            prefix = top + "hidden_correction.";
             op("swiglu_3072", 12, 256, {matrixW, matrixX, q, d});
             mv("down_proj", 3072, 3072, residual);
             op("df_add", 12, 256, {delta, residual});
@@ -1013,15 +1033,48 @@ class Decoder {
             program.end[s] = plan->ops.size();
         }
     }
+    // DFly2.1 reads the vocabulary head once for the whole block. Each proposal
+    // then adds a rank-128 update that depends on the token before it.
+    void correctLogits(DraftPlan& program, int width, int count) {
+        const string top = "model.dfly_layers.";
+        auto norm = [&](Ptr src, const string& name, Ptr dst, Ptr codes, Ptr scale) {
+            op("df_norm", 1, 512, {src, f(name,3072), dst, codes, scale});
+        };
+        prefix = top;
+        for (int s = 0; s < width; ++s) norm(row(x,s), "final_norm", row(delta,s), row(q,s), row(d,s));
+        const int rows = shortHead.weight ? shortHead.rows : vocab;
+        op("b"+to_string(width)+"_pal_qmv_3072_"+to_string(rows), rows/4, 128,
+           {shortHead.weight ? shortHead.weight : weights.get("output.weight").data, q, d, logits});
+        prefix = top + "logit_correction.";
+        for (int s = 0; s < count; ++s) {
+            Ptr state = s ? static_cast<char*>(row(input,s-1))+offsetof(Input,token) : input;
+            op("df_embed", 24, 128, {weights.get("token_embd.weight").data, state, up});
+            norm(row(delta,s), "hidden_norm", residual, q, d);
+            norm(up, "embed_norm", residual, static_cast<char*>(q)+3072, static_cast<float*>(d)+96);
+            mv("gate_proj", 6144, 3072, matrixW);
+            mv("up_proj", 6144, 3072, matrixX);
+            op("swiglu_3072", 12, 256, {matrixW, matrixX, q, d});
+            mv("down_proj", 3072, 128, residual);
+            op("d21_low", 1, 128, {residual, static_cast<float*>(weights.get(prefix+"slot_scale").data)+s, row(delta,s),
+                weights.get(top+"confidence_head.proj.weight").data, weights.get(top+"confidence_head.proj.bias").data,
+                static_cast<char*>(row(input,s))+offsetof(Input,probability), q, d});
+            op("d21_tiles_"+to_string(rows), rows/512, 512,
+               {shortHead.weight ? shortHead.correction : correctionHead(), q, d, static_cast<float*>(logits)+size_t(s)*rows, best, indices});
+            if (shortHead.weight) op("d21_pick", 1, 128, {best, indices, shortHead.device, row(result,s)});
+            else op("head_pick", 1, 256, {best, indices, row(result,s)});
+            program.end[s] = plan->ops.size();
+        }
+        prefix.clear();
+    }
 public:
     size_t reused = 0;
     std::unique_ptr<Vision> vision;
-    Decoder(const fs::path& modules, const fs::path& pack, int context, bool enableDraft, const fs::path& b6Pack,
+    Decoder(const fs::path& modules, const fs::path& pack, int context, const fs::path& drafter, bool prefixDrafter,
             int limit, bool images, bool dual) :
         gpu(modules, images), weights(gpu, pack, context * (dual ? 2 : 1), 3 + (images ? 2 : 0) +
-                                    (!b6Pack.empty() ? 4 : enableDraft ? 1 : 0)),
+                                    (drafter.empty() ? 0 : prefixDrafter ? 4 : 1)),
         eg(pack.string(), weights.table.string(), weights.tableOffset), capacity(context),
-        dfly(enableDraft), b6(!b6Pack.empty()), depth(limit) {
+        dfly(!drafter.empty()), b6(prefixDrafter), depth(limit) {
         float freq[32];
         for (int i = 0; i < 32; ++i) freq[i] = powf(powf(1e7f, -2.f / 64), float(i));
         check(hipMemcpy(sinksFreq, freq, sizeof(freq), hipMemcpyHostToDevice), "position frequencies");
@@ -1048,14 +1101,14 @@ public:
         }
         activate(0);
         if (dfly) {
-            if (b6) loadB6(weights, gpu, b6Pack);
-            else loadDraft(weights, gpu, pack);
+            if (b6) loadB6(weights, gpu, drafter);
+            else loadDFly21(weights, gpu, drafter);
             if (envSize("HY4_NATIVE_DRAFT_VOCAB")) loadDraftVocab(modules/"draft_vocab.txt");
             Ptr lists = gpu.alloc((indexedLimit+maxDraft+2) * sizeof(int));
-            Ptr block = b6 ? gpu.alloc((maxDraft+1)*576*2) : nullptr;
+            Ptr block = b6 ? gpu.alloc((b6Depth+1)*576*2) : nullptr;
             for (unsigned id = 0; id < (dual ? 2u : 1u); ++id) {
                 activate(id);
-                for (int n = 2; n <= depth+1; ++n) buildDraft(n, lists, block);
+                for (int n = 1; n <= depth; ++n) buildDraft(n, lists, block);
             }
             activate(0);
         }
@@ -1290,13 +1343,12 @@ public:
             host[i].token = i ? 120009 : token;
         }
         program.work.ops[program.feature].args[0] = sessions[active].feature ? sessions[active].feature : row(act,lastSlot);
-        // Avoid streaming another vocabulary head after a low-confidence
-        // pick. Preserve the dense drafter's single-submit behavior.
+        // Avoid paying for another correction after a low-confidence pick.
         size_t dispatched = 0;
         int count = 0;
         float confidence = 1;
         while (count < limit) {
-            const size_t end = b6 ? program.end[count] : program.work.ops.size();
+            const size_t end = program.end[count];
             if (dispatched < end) {
                 const auto segStart = Clock::now();
                 while (dispatched < end) program.work.ops[dispatched++].launch(gpu.stream, host->start);
@@ -1339,7 +1391,7 @@ public:
         step({window, size_t(k+1)}, true, true);
         int keep = 0;
         for (;;) {
-            // B6 and lookup propose point masses. A target draw equal to
+            // The drafters and lookup propose point masses. A target draw equal to
             // the proposal accepts it; otherwise that same draw is already
             // distributed as the residual. Never sample a discarded suffix.
             int t = pick(sampler, keep, pos+keep+1);
@@ -1769,19 +1821,20 @@ int main(int argc, char** argv) try {
     std::string pack;
     std::ofstream dump;
     int ctx = 524288;
-    bool dfly = false, frontend = false, images = false, dual = false;
+    bool b6 = false, frontend = false, images = false, dual = false;
     std::string rgb, size, output;
-    std::string b6Pack;
+    std::string drafter;
     int depth = -1;
     native::Decoder::Confidence floor{0.6f, 0.f};
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--pack" && i + 1 < argc) pack = argv[++i];
         else if (a == "--max-context" && i + 1 < argc) ctx = std::stoi(argv[++i]);
-        else if (a == "--dfly2") dfly = true;
-        else if (a == "--dfly2-b6" && i + 1 < argc) {
-            b6Pack = argv[++i];
-            native::require(!b6Pack.empty(), "expected a B6 pack directory");
+        else if ((a == "--dfly21" || a == "--dfly2-b6") && i + 1 < argc) {
+            native::require(drafter.empty(), "select only one drafter");
+            b6 = a == "--dfly2-b6";
+            drafter = argv[++i];
+            native::require(!drafter.empty(), "expected a drafter directory");
         }
         else if (a == "--draft" && i + 1 < argc) {
             depth = std::stoi(argv[++i]);
@@ -1799,12 +1852,10 @@ int main(int argc, char** argv) try {
             dump.open(argv[++i], std::ios::binary);
             native::require(bool(dump), "cannot open logit output");
         }
-        else if (a != "--serve") throw std::runtime_error("usage: hy4 --pack DIR (--encode-image RGB --size WxH --dump-image FILE | --serve [--frontend] [--vision] [--max-context N] [--dfly2 | --dfly2-b6 DIR] [--draft 1..3 (B6: 1..5)] [--draft-floor 0..1] [--prefix-floor 0..1])");
+        else if (a != "--serve") throw std::runtime_error("usage: hy4 --pack DIR (--encode-image RGB --size WxH --dump-image FILE | --serve [--frontend] [--vision] [--max-context N] [--dfly21 DIR | --dfly2-b6 DIR] [--draft 1..7 (B6: 1..5)] [--draft-floor 0..1] [--prefix-floor 0..1])");
     }
     native::require(!pack.empty() && ctx >= 2 && ctx <= 1048576, "invalid pack or context");
-    const bool b6 = !b6Pack.empty();
-    native::require(!b6 || !dfly, "select only one drafter");
-    const int limit = b6 ? native::maxDraft : native::denseDepth;
+    const int limit = b6 ? native::b6Depth : native::maxDraft;
     if (depth < 0) depth = limit;
     native::require(depth <= limit && floor.token >= 0 && floor.token <= 1 && floor.prefix >= 0 && floor.prefix <= 1,
                     "invalid draft depth or confidence");
@@ -1816,9 +1867,9 @@ int main(int argc, char** argv) try {
     }
     native::require(!dual || (b6 && !images && !frontend && !dump.is_open() && ctx <= 262144 && depth == 5),
                     "--dual requires B6 depth 5, native text protocol and <=262144 tokens per slot");
-    native::Decoder model(modules, pack, ctx, dfly || b6, b6Pack, depth, images, dual);
+    native::Decoder model(modules, pack, ctx, drafter, b6, depth, images, dual);
     if (dual) native::serveDual(model, ctx, floor);
-    else native::serve(model, ctx, dump, dfly || b6, b6, depth, floor, frontend);
+    else native::serve(model, ctx, dump, !drafter.empty(), b6, depth, floor, frontend);
 } catch (const std::exception& e) {
     std::cerr << "hy4: " << e.what() << '\n';
     return 1;

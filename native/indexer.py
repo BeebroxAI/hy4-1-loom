@@ -384,7 +384,7 @@ def select(wide=False):
 
 def extend():
     # Read the last committed target row, never the end of a rejected tile.
-    begin('extend', 9, 256, [0, 1, 256, 2048], anchor='2xi32', picks='4096x2049xi32', out='2055xi32')
+    begin('extend', 9, 256, [0, 1, 256, 2048], anchor='2xi32', picks='4096x2049xi32', out='2056xi32')
     print('''  %raw = view.load %anchor[0] : view<2xi32> -> i32
   %base = index.cast %raw : i32 to index
   %sr = view.load %anchor[1] : view<2xi32> -> i32
@@ -405,12 +405,12 @@ def extend():
   %first = index.cmp eq, %i, %c0 : index
   scf.if %first {
     %nk = index.cast %total : index to i32
-    view.store %nk, %out[0] : i32, view<2055xi32>
+    view.store %nk, %out[0] : i32, view<2056xi32>
   }
   %live = index.cmp ult, %i, %total : index
   scf.if %live {
     %dest = index.add %i, %c1 : index
-    %j = index.assume %dest [range(%dest, 1, 2054)] : index
+    %j = index.assume %dest [range(%dest, 1, 2055)] : index
     %old = index.cmp ult, %i, %past : index
     %lookup = scalar.andi %sparse, %old : i1
     %id = scf.if %lookup -> (i32) {
@@ -423,7 +423,7 @@ def extend():
       %key2 = index.cast %abs : index to i32
       scf.yield %key2 : i32
     }
-    view.store %id, %out[%j] : i32, view<2055xi32>
+    view.store %id, %out[%j] : i32, view<2056xi32>
   }''')
     end()
 

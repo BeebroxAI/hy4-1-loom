@@ -766,10 +766,10 @@ if __name__ == '__main__':
                     matrix.kernel(fmt, gate, job, cached=True)
     for width in WIDE_ROWS:
         bucket(width)
-    for width in (2, 3, 4, 5, 6, 8, 16):
+    for width in (2, 16):
         pair_routes(width)
     for fmt in ('iq4', 'q5'):
         shared(fmt, True)
         shared(fmt, False)
-    for width in (3, 4, 5, 6):
+    for width in (3, 4, 5, 6, 7, 8):
         quad_routes(width)

@@ -6,7 +6,7 @@ the list costs acceptance, never correctness.
 """
 
 import dense
-from dfly import RowKernel
+from dfly import RowKernel, corrected_tiles
 
 ROWS = 49152
 TILES = ROWS // 512
@@ -59,7 +59,27 @@ def pick():
     k.finish()
 
 
+def corrected_pick():
+    # As short_pick, for DFly2.1: its confidence head already gave the probability.
+    k = RowKernel('d21_pick', 1, 128, values=TILES, slots=None, list=None, token=None)
+    k.view('slots', TILES, 'i32')
+    k.view('list', ROWS + 1, 'i32')
+    k.view('token', 1, 'i32')
+    tile = k.bound(k.expr(f'index.rem {k.t}, {k.const(TILES)} : index'), TILES)
+    score = k.load('values', tile)
+    peak = k.expr(f'kernel.workgroup.reduce<maxnumf> {score} : f32')
+    win = k.expr(f'scalar.cmpf oeq, {score}, {peak} : f32')
+    choice = k.expr(f"scf.select {win}, {k.load('slots', tile)}, {k.const(ROWS, 'i32')} : i32")
+    best = k.expr(f'kernel.workgroup.reduce<minsi> {choice} : i32')
+    slot = k.bound(k.expr(f'index.cast {best} : i32 to index'), ROWS + 1)
+    with k.when(k.expr(f'index.cmp eq, {k.t}, %zero : index')):
+        k.store(k.load('list', slot), 'token', 0)
+    k.finish()
+
+
 if __name__ == '__main__':
+    corrected_tiles(ROWS)
+    corrected_pick()
     dense.qmv(3072, ROWS, palette=True)
     tiles()
     pick()

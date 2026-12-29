@@ -212,19 +212,22 @@ def _qmv(k, n, heads, width, palette, wide):
 import gen_direct2 as _q8u18
 
 if __name__ == '__main__':
+    import draft_head
     import qmatrix
     print(_q8u18.helpers())
     qmatrix.generate()
-    for width in (2, 3, 4, 5, 6, 8, 16):
+    for width in (2, 3, 4, 5, 6, 7, 8, 16):
         for k, n in dense.Q8:
-            if n != 120832 or width <= 6:
+            if n != 120832 or width <= 8:
                 qmv(k, n, width=width)
-        if width <= 6:
+        if width <= 7:
             for k, n in dense.DRAFT_Q8:
-                if width <= 4 or 9216 not in (k, n):
-                    qmv(k, n, width=width)
+                qmv(k, n, width=width)
+            qmv(3072, draft_head.ROWS, width=width, palette=True)
+        if width <= 6:
             qmv(3072, 1536, width=width)
             qmv(1536, 3072, width=width)
+        if width <= 8:
             qmv(3072, 120832, width=width, palette=True)
         qmv(3072, 4608, width=width, palette=True)
         qmv(1536, 3072, 2, width=width)

@@ -224,8 +224,8 @@ def store_body(h, capacity):
 
 def key_count(h, short=False, draft=False):
     if h == 32:
-        bounds = '0, 128' if short else ('1, 2054' if draft else '1, 2048')
-        print(f'''  %count_raw = view.load %keysv[0] : view<{2055 if draft else 2049}xi32> -> i32
+        bounds = '0, 128' if short else ('1, 2055' if draft else '1, 2048')
+        print(f'''  %count_raw = view.load %keysv[0] : view<{2056 if draft else 2049}xi32> -> i32
   %count = scalar.assume %count_raw [range(%count_raw, {bounds})] : i32
   %nk = index.cast %count : i32 to index''')
     else:
@@ -242,7 +242,7 @@ def attend(h, capacity, chunks, *, batched=False, variant='attend'):
     group = {'pair': 2, 'quad': 4}.get(variant, 1)
     begin('df_attend' if draft else variant, h, (chunks, h // group), 32, batched=batched,
           qabs=f'{h}x8x32x2xf32', rope=f'{h}x32x2xf32',
-          cache=cache, state='2xi32' if h == 64 else None, keys=('2055xi32' if draft else '2049xi32') if h == 32 else None,
+          cache=cache, state='2xi32' if h == 64 else None, keys=('2056xi32' if draft else '2049xi32') if h == 32 else None,
           sinks=None, partials=part)
     key_count(h, draft=draft)
     # One row in flight keeps the four-head path within the VGPR budget.
@@ -315,7 +315,7 @@ def attend_chunk(h, cache, part, depth, *, local=False, draft=False, group=1, tw
         print(f'''    %entry = index.add %start, {lane} : index
     %entry1 = index.add %entry, %c1 : index
     %key = index.min %entry1, %nk : index
-    %mypos = view.load %keysv[%key] : view<{2055 if draft else 2049}xi32> -> i32''')
+    %mypos = view.load %keysv[%key] : view<{2056 if draft else 2049}xi32> -> i32''')
     else:
         print(f'''    %ring = index.constant {SWA_RING} : index
     %lo = index.sub %seen, {'%first_count' if twin else '%nk'} : index
@@ -437,7 +437,7 @@ def combine(h, chunks, *, raw=False, batched=False):
     name = 'b6_context' if raw else 'df_combine' if draft else 'combine'
     outputs = {'latent': f'{h}x128x4xf32'} if raw else {'codes': f'{h}x128x4xi8', 'd': f'{h}x16xf32'}
     begin(name, h, (h, 1), 128, batched=batched, partials=part, state='2xi32' if h == 64 else None,
-          keys=('2055xi32' if draft else '2049xi32') if h == 32 else None, sinks=f'{h}xf32', **outputs)
+          keys=('2056xi32' if draft else '2049xi32') if h == 32 else None, sinks=f'{h}xf32', **outputs)
     key_count(h, draft=draft)
     print('  %lane = index.rem %tid, %c32 : index')
     combine_chunks(h, chunks, part, raw=raw)

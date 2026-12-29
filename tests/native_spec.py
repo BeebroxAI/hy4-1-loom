@@ -158,8 +158,8 @@ def wide_cases(proc, document, dump):
 
 def run(args):
     rows = json.loads(args.control.read_text())['rows']
-    depth = args.depth or (5 if args.b6 else 3)
-    drafter = ['--dfly2-b6', args.b6] if args.b6 else ['--dfly2']
+    depth = args.depth or (5 if args.b6 else 7)
+    drafter = ['--dfly2-b6', args.b6] if args.b6 else ['--dfly21', args.dfly21]
     command = [args.exe, '--serve', '--pack', args.pack, '--max-context', '524288',
                *drafter, '--draft', str(depth), '--draft-floor', str(args.floor)]
     if args.vision:
@@ -272,8 +272,10 @@ if __name__ == '__main__':
         parser.add_argument(arg,type=Path)
     parser.add_argument('--floor',type=float,default=0.6)
     parser.add_argument('--prefix-floor', type=float)
-    parser.add_argument('--b6', type=Path, help='prepared AngelSlim DFly2-B6 pack')
-    parser.add_argument('--depth', type=int, choices=range(1,6))
+    drafter = parser.add_mutually_exclusive_group(required=True)
+    drafter.add_argument('--dfly21', type=Path, help="directory with Hy4.1-flash's DFly2.1 shard as model.safetensors")
+    drafter.add_argument('--b6', type=Path, help='prepared AngelSlim DFly2-B6 pack')
+    parser.add_argument('--depth', type=int, choices=range(1,8))
     parser.add_argument('--vision', action='store_true')
     parser.add_argument('--prefill-ab', action='store_true', help='check and time cold 8/16-wide prompt tiles')
     parser.add_argument('--prefill-doc', type=Path, help='with --prefill-ab, compare 16/256/512/1024 on a real document')
