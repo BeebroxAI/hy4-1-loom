@@ -1,17 +1,56 @@
-# HY4-1-loom: Hy4-flash on one AMD Strix Halo
+# HY4-1-loom: Hy4.1-flash on one AMD Strix Halo
 
-![Hy4-flash Maya-L on Strix Halo](docs/assets/hy4-1-loom-release.png)
-
-A native inference engine for [Tencent's Hy4-flash](https://huggingface.co/tencent/Hy4-flash) (220B parameters, about 12B
+A native inference engine for [Tencent's Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) (220B parameters, about 12B
 active per token) on a single Strix Halo machine with 128 GB of memory. The GPU kernels are written in
 [AMD Loom](https://github.com/ROCm/hrx-system) for the Radeon 8060S (`gfx1151`).
 
-It runs [Peasant Smith's Maya-L weights](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF): 8-bit attention, shared
-experts and output head, 4-bit routed experts (5-bit on five layers). Other quantizations do not load.
+It runs [Peasant Smith's Maya-L weights](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF): 8-bit attention, shared
+experts and output head, 4-bit routed experts (5-bit on five layers). Other quantizations do not load. Tencent's DFly2.1
+drafter proposes up to seven tokens at a time.
 
 ## Measured speed
 
-Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-25.
+Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-29.
+
+| Decode, 40 prompts of up to 192 new tokens | First run | Second run |
+|---|---:|---:|
+| Up to 7 drafts (default) | **37.7 tok/s** | **37.7 tok/s** |
+| Up to 5 drafts | 37.3 tok/s | 37.3 tok/s |
+| No drafting | 21.4 tok/s | not repeated |
+
+| With 7 drafts, by type of text | Prompts | tok/s |
+|---|---:|---:|
+| Short chat | 15 | 48.4 |
+| Short chat with thinking, temperature 0.9 | 15 | 35.0 |
+| Editing code in a 60K-token context | 1, run twice | 34.6 |
+| Writing code | 3 | 32.1 |
+| Editing code in a 16K-token context | 1, run twice | 31.3 |
+| Slovene | 3 | 28.2 |
+
+- All 40 texts were the same with 7 drafts, 5 drafts and no drafting, at temperature 0 and with seeded sampling at 0.9.
+
+| Reading a prompt from an empty cache | Time |
+|---|---:|
+| 131K tokens | 191.1 s |
+| 262K tokens | 395.2 s |
+| 523K tokens | 819.0 s |
+
+- At 523K tokens it found 12 of 12 facts hidden in the prompt and decoded at 17.9 tok/s without drafting. One pass.
+
+### Compared with Hy4-flash
+
+Hy4-flash with its own drafter (DFly2-B6, 5 drafts) averaged 38.4 tok/s on the same 40 prompts, so Hy4.1-flash is 1.8%
+slower to decode: about 9% on Slovene and 6% on code, but 18% faster on the 60K-token edit. The models write different
+texts, so this is not equal work. Prompt reading takes the same time.
+
+## Earlier measurements with Hy4-flash
+
+This engine ran Hy4-flash until 2026-12-28. The kernel measurements below were made with it and the DFly2-B6 drafter.
+The two models have the same tensor layout and use the same prompt-reading kernels.
+
+![Hy4-flash Maya-L on Strix Halo](docs/assets/hy4-1-loom-release.png)
+
+### First release (2026-12-25)
 
 | Decode | tok/s |
 |---|---:|
@@ -228,9 +267,13 @@ Any variable can be set to `0` before starting (for example `HY4_NATIVE_PREFILL_
 
 ## Quality
 
-Measured against Tencent's BF16 original on 10,888 tokens that Hy4-flash wrote itself: mean KL 0.0087, and the same first
-choice at 96.6% of positions. This was measured on the Maya-L weights in our own test harness, not through this engine's
-kernels. Peasant Smith reports 0.012 and 96.6% on a larger set.
+- **Known weak spot:** on long, repetitive synthetic machine logs, Hy4.1-flash predicts clearly worse than Hy4-flash (loss 2.62
+  against 1.94 on one passage). It failed the limit we had set for that test. Project Maya's engine shows a similar drop, so
+  the model or its quantization is the likely cause, but this is not proven.
+- On code samples it predicted better than Hy4-flash (loss 1.16 against 1.43, 6 passages, most of the gain from one file). On
+  book text the difference was within the noise (3.43 against 3.61, 10 passages).
+- These weights have not been compared with Tencent's BF16 original here. For Hy4-flash Maya-L we measured a mean KL of 0.0087
+  and the same first choice at 96.6% of 10,888 positions, in our own test harness.
 
 ## Install
 
@@ -248,14 +291,15 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 ## Limits
 
 - Tested on `gfx1151` only. One request runs at a time; others wait.
+- Thinking is on or off. The levels low, medium, high and max gave the same output.
 - The setup here is text only, with a 524,288-token context. It uses about 97 GiB of GPU memory.
 
 ## Credits
 
-- **[Tencent Hy team](https://huggingface.co/tencent/Hy4-flash)**: the Hy4-flash model.
-- **[Peasant Smith](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF) and [Project Maya](https://github.com/mw00/project-maya)**:
+- **[Tencent Hy team](https://huggingface.co/tencent/Hy4.1-flash)**: the Hy4.1-flash model and its DFly2.1 drafter.
+- **[Peasant Smith](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF) and [Project Maya](https://github.com/mw00/project-maya)**:
   the Maya-L weights and the HTTP server.
-- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)**: the DFly2-B6 drafter.
+- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)**: the DFly2-B6 drafter used with Hy4-flash.
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**: the GGUF format and quantization types.
 - **[AMD ROCm / Loom](https://github.com/ROCm/hrx-system)**: the compiler and GPU runtime.
 
