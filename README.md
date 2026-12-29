@@ -5,29 +5,35 @@ active per token) on a single Strix Halo machine with 128 GB of memory. The GPU 
 [AMD Loom](https://github.com/ROCm/hrx-system) for the Radeon 8060S (`gfx1151`).
 
 It runs [Peasant Smith's Maya-L weights](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF): 8-bit attention, shared
-experts and output head, 4-bit routed experts (5-bit on five layers). Other quantizations do not load. Tencent's DFly2.1
-drafter proposes up to seven tokens at a time.
+experts and output head, 4-bit routed experts (5-bit on five layers). Other quantizations do not load. The
+[DFly2-B6 drafter](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6), trained for Hy4-flash, proposes up to five tokens at
+a time. The model's own DFly2.1 drafter also works, but was slower on prose.
 
 ## Measured speed
 
 Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-29.
 
-| Decode, 40 prompts of up to 192 new tokens | First run | Second run |
+| Decode, 52 prompts of up to 200 new tokens | First run | Second run |
 |---|---:|---:|
-| Up to 7 drafts (default) | **37.7 tok/s** | **37.7 tok/s** |
-| Up to 5 drafts | 37.3 tok/s | 37.3 tok/s |
-| No drafting | 21.4 tok/s | not repeated |
+| DFly2-B6, up to 5 drafts (default) | **34.8 tok/s** | **34.9 tok/s** |
+| DFly2.1, up to 7 drafts | 33.6 tok/s | 33.6 tok/s |
 
-| With 7 drafts, by type of text | Prompts | tok/s |
-|---|---:|---:|
-| Short chat | 15 | 48.4 |
-| Short chat with thinking, temperature 0.9 | 15 | 35.0 |
-| Editing code in a 60K-token context | 1, run twice | 34.6 |
-| Writing code | 3 | 32.1 |
-| Editing code in a 16K-token context | 1, run twice | 31.3 |
-| Slovene | 3 | 28.2 |
+| By type of text, tok/s | Prompts | DFly2-B6 | DFly2.1 |
+|---|---:|---:|---:|
+| Prose | 6 | **28.6** | 24.3 |
+| Prose with thinking, temperature 0.9 | 6 | **27.0** | 24.9 |
+| Short chat | 15 | 47.8 | **48.5** |
+| Short chat with thinking, temperature 0.9 | 15 | 34.1 | **35.1** |
+| Slovene | 3 | **31.7** | 28.2 |
+| Writing code | 3 | **33.7** | 32.4 |
+| Editing code in a 16K-token context | 1, run twice | **31.9** | 31.4 |
+| Editing code in a 60K-token context | 1, run twice | 35.4 | 35.4 |
 
-- All 40 texts were the same with 7 drafts, 5 drafts and no drafting, at temperature 0 and with seeded sampling at 0.9.
+- Prose decides it. On the 40 prompts that are not prose, both drafters average 37.8 tok/s.
+- All 52 texts were the same with either drafter, at temperature 0 and with seeded sampling at 0.9.
+- On the same 40 prompts, DFly2.1 with 5 drafts reached 37.3 tok/s, and no drafting 21.4.
+- To use DFly2.1, put the last shard of [Tencent's release](https://huggingface.co/tencent/Hy4.1-flash) in a folder as
+  `model.safetensors` and pass `--dfly21 DIR --draft 7 --draft-floor 0.8 --prefix-floor 0.8` in `build/config.json`.
 
 | Reading a prompt from an empty cache | Time |
 |---|---:|
@@ -39,9 +45,9 @@ Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-29.
 
 ### Compared with Hy4-flash
 
-Hy4-flash with its own drafter (DFly2-B6, 5 drafts) averaged 38.4 tok/s on the same 40 prompts, so Hy4.1-flash is 1.8%
-slower to decode: about 9% on Slovene and 6% on code, but 18% faster on the 60K-token edit. The models write different
-texts, so this is not equal work. Prompt reading takes the same time.
+With the same DFly2-B6 drafter, Hy4-flash averaged 38.4 tok/s on the 40 prompts that are not prose, against 37.8 for
+Hy4.1-flash. On the 12 prose prompts it reached 30.4 (one run) against 27.8. The models write different texts, so this is not
+equal work. Prompt reading takes the same time.
 
 ## Earlier measurements with Hy4-flash
 
@@ -296,10 +302,10 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 
 ## Credits
 
-- **[Tencent Hy team](https://huggingface.co/tencent/Hy4.1-flash)**: the Hy4.1-flash model and its DFly2.1 drafter.
+- **[Tencent Hy team](https://huggingface.co/tencent/Hy4.1-flash)**: the Hy4.1-flash model and its DFly2.1 drafter, which the engine can also load.
 - **[Peasant Smith](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF) and [Project Maya](https://github.com/mw00/project-maya)**:
   the Maya-L weights and the HTTP server.
-- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)**: the DFly2-B6 drafter used with Hy4-flash.
+- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)**: the DFly2-B6 drafter.
 - **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**: the GGUF format and quantization types.
 - **[AMD ROCm / Loom](https://github.com/ROCm/hrx-system)**: the compiler and GPU runtime.
 
