@@ -9,7 +9,10 @@ experts and output head, 4-bit routed experts (5-bit on five layers). Other quan
 [DFly2-B6 drafter](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6), trained for Hy4-flash, proposes up to five tokens at
 a time. The model's own DFly2.1 drafter also works, but was slower on prose.
 
-![Hy4.1-flash compared with the first Hy4-flash builds: decode and prompt reading speed, and credits](docs/assets/hy4.1-flash-gains.png)
+![Hy4.1-flash on one Strix Halo: prompt reading 759 tok/s at 32K and 706 at 512K, decode 34.9 tok/s on average, a pagoda scene coded by the model, and credits](docs/assets/hy4.1-flash-speed.png)
+
+The pagoda is a frame from a live three.js scene that Hy4.1-flash wrote on this engine from one prompt. It worked as a coding
+agent and fixed its own errors along the way.
 
 ## Gains over the first Hy4-flash builds
 
