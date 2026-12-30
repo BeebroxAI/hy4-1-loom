@@ -22,14 +22,17 @@ class Vision {
         Dispatch{gpu.resolve(name),n,y,threads,Size::Fixed,args,name}.launch(gpu.stream,0);
     }
     void mm(Ptr weight, Ptr x, Ptr dst, unsigned m, unsigned k, unsigned n) {
-        run("vision_mm_" + to_string(k) + "_" + to_string(n), (n+63)/64, {weight,x,dst}, (m+15)/16, k == P ? 128 : 32);
+        const string name = "vision_mm_" + to_string(k) + "_" + to_string(n);
+        if (k == P) run(name, (n+63)/64, {weight,x,dst}, (m+15)/16, 128);
+        else run(name, (n+63)/64, {weight,x,dst}, (m+127)/128*4, 32); // clusters of 4 x 32 rows
     }
     static uint16_t roundBF(float f) {
         auto u = std::bit_cast<uint32_t>(f);
         return uint16_t((u + 0x7fff + ((u >> 16) & 1)) >> 16);
     }
-    // Convert each matrix once at load, not once per image. Q8 blocks have
-    // a binary16 scale and 32 signed codes. Projector kernels use OIHW order.
+    // Convert each matrix once at load, not once per image, into the packed
+    // tiles of vision_mm.py. Q8 blocks have a binary16 scale and 32 signed
+    // codes. Projector kernels use OIHW order.
     void load(const fs::path& pack) {
         std::ifstream cfg(pack/"hy4.txt"), manifest(pack/"tensors.txt");
         std::map<string,string> meta;
@@ -65,8 +68,9 @@ class Vision {
             require(t.shard == shard && t.bytes == bytes && file.seekg(t.offset).read(static_cast<char*>(dst),bytes), "invalid mmproj tensor: "+name);
         };
         std::vector<float> raw;
-        std::vector<uint16_t> converted;
-        auto tensor = [&](const string& name, size_t count, bool compact = false, char* dst = nullptr) -> Ptr {
+        std::vector<uint16_t> converted, tiles;
+        auto tensor = [&](const string& name, size_t count, size_t k = 0, char* dst = nullptr) -> Ptr {
+            const bool compact = k; // a matrix with rows of k
             const auto& fmt = tensors.at(name).format;
             const bool q8 = fmt == "Q8_0", half = fmt == "F16";
             require(fmt == "F32" || (compact && (half || (q8 && !(count%32)))), "bad vision format: "+name);
@@ -85,12 +89,15 @@ class Vision {
                         for (int j = 0; j < 32; ++j) converted[i+j] = roundBF(scale*int8_t(src[2+j]));
                     }
                 } else for (size_t i = 0; i < count; ++i) converted[i] = roundBF(half ? fp16(src+2*i) : raw[i]);
-                upload(dst,converted.data(),count*2);
+                tiles.resize(count);
+                for (size_t row = 0; row < count/k; ++row) for (size_t j = 0; j < k; j += 16)
+                    std::copy_n(&converted[row*k+j],16,&tiles[(row/16*k+j)*16+row%16*16]);
+                upload(dst,tiles.data(),count*2);
             }
             return dst;
         };
         auto linear = [&](const string& name, int k, int n, bool compact=true) {
-            return Linear{tensor(name+".weight", k*n, compact), tensor(name+".bias", n)};
+            return Linear{tensor(name+".weight", k*n, compact ? k : 0), tensor(name+".bias", n)};
         };
         grid.resize(128*128*D);
         require(tensors.at("v.position_embd.weight").format == "F32", "invalid position grid");
@@ -104,8 +111,8 @@ class Vision {
             layer.qkv = {gpu.alloc(3*D*D*2),gpu.alloc(3*D*4)};
             for (int j = 0; j < 3; ++j) {
                 string key = p+"attn_"+"qkv"[j];
-                tensor(key+".weight",D*D,true,static_cast<char*>(layer.qkv.w)+j*D*D*2);
-                tensor(key+".bias",D,false,static_cast<char*>(layer.qkv.b)+j*D*4);
+                tensor(key+".weight",D*D,D,static_cast<char*>(layer.qkv.w)+j*D*D*2);
+                tensor(key+".bias",D,0,static_cast<char*>(layer.qkv.b)+j*D*4);
             }
             layer.out = linear(p+"attn_out",D,D);
             layer.up = linear(p+"ffn_up",D,F);
@@ -182,8 +189,9 @@ public:
         for (const auto& l : layers) {
             run("vision_layernorm",n,{h,l.ln1.w,l.ln1.b,bf});
             mm(l.qkv.w,bf,temp,n,D,3*D);
-            run("vision_qkv_bias",n,{temp,l.qkv.b});
-            run("vision_attn",n/4,{temp,shape,bf},16,32);
+            // The packed keys and values follow the attention output in bf.
+            for (auto name : {"vision_pack", "vision_attn"})
+                run(name,(n+15)/16,{temp,l.qkv.b,shape,bf},16,32);
             mm(l.out.w,bf,temp,n,D,D);
             run("vision_residual",n,{h,temp,l.out.b});
             run("vision_layernorm",n,{h,l.ln2.w,l.ln2.b,bf});
