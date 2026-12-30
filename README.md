@@ -13,17 +13,17 @@ a time. The model's own DFly2.1 drafter also works, but was slower on prose.
 
 ## Gains over the first Hy4-flash builds
 
-| | Hy4-flash, 25 to 27 December | Hy4.1-flash, 29 December | Change |
+| | Hy4-flash, 25 to 27 December | Hy4.1-flash, 30 December | Change |
 |---|---:|---:|---:|
 | Decode without drafting | 21.6 tok/s | 21.6 tok/s | 0% |
 | Decode with drafting, average of 10 prompts | 32.4 tok/s | **33.8 tok/s** | +4% |
-| Decode with drafting, code prompt | 43.0 tok/s | **47.7 tok/s** | +11% |
-| Decode with drafting, prose prompt | 32.7 tok/s | **33.5 tok/s** | +2% |
-| Reading 1K tokens | 502 tok/s | **637 tok/s** | +27% |
-| Reading 2K tokens | 430 tok/s | **559 tok/s** | +30% |
-| Reading 8K tokens (average of two documents) | 440 tok/s | **683 tok/s** | +55% |
-| Reading 32K tokens | 426 tok/s | **701 tok/s** | +64% |
-| Reading 523K tokens | 446 tok/s | **639 tok/s** | +43% |
+| Decode with drafting, code prompt | 43.0 tok/s | **47.6 tok/s** | +11% |
+| Decode with drafting, prose prompt | 32.7 tok/s | **33.4 tok/s** | +2% |
+| Reading 1K tokens | 502 tok/s | **666 tok/s** | +33% |
+| Reading 2K tokens | 430 tok/s | **591 tok/s** | +38% |
+| Reading 8K tokens (average of two documents) | 440 tok/s | **732 tok/s** | +66% |
+| Reading 32K tokens | 426 tok/s | **759 tok/s** | +78% |
+| Reading 523K tokens | 446 tok/s | **706 tok/s** | +58% |
 
 - Same prompts, greedy sampling, up to 256 new tokens, two passes; the 523K prompt was read once per build.
 - The prompt-reading gain comes from the engine: on the same build both models read equally fast.
@@ -58,11 +58,29 @@ Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-29.
 
 | Reading a prompt from an empty cache | Time |
 |---|---:|
-| 131K tokens | 191.1 s |
-| 262K tokens | 395.2 s |
-| 523K tokens | 819.0 s |
+| 131K tokens | 175.3 s |
+| 262K tokens | 357.3 s |
+| 523K tokens | 741.2 s |
 
-- At 523K tokens it found 12 of 12 facts hidden in the prompt and decoded at 17.9 tok/s without drafting. One pass.
+- At 523K tokens it found 12 of 12 facts hidden in the prompt and decoded at 19.3 tok/s without drafting. One pass, 2026-12-30.
+
+## Pictures
+
+Picture input is on by default. The server takes OpenAI `image_url` parts and Anthropic `image` blocks, as base64 data,
+http(s) links or paths on the server.
+
+| Picture | Tokens | Time to read the prompt |
+|---|---:|---:|
+| 1280x416 | 533 | 1.6 s |
+| 960x672 | 651 | 2.0 s |
+| 2048x2048 (the largest size used) | 4,160 | 33.7 s |
+
+- The picture encoder matches Project Maya's on six pictures: mean cosine similarity of the output rows 0.9999 or higher.
+- Eight picture prompts gave the same text with and without drafting. Maya's engine agreed on the content of all eight.
+- Small print can be misread: on a full 2048x2048 page, this engine and Maya's both read `TURQ-5182` as `TURQO-5182`.
+- Text answers and drafted decode speed did not change with pictures on.
+- Video is refused. Tencent lists text and images as the model's inputs.
+- To turn pictures off, remove `--vision` from `build/config.json`.
 
 ### Compared with Hy4-flash
 
@@ -283,7 +301,7 @@ Hy4.1-flash, the build of 2026-12-29 against the new one, full 512K context, one
 - The 5-bit expert gate, router, index query, mixing and sliding-window attention are faster too.
 - Two repeated tests at 131K, each with the previous build before and after, gave +5.4% and a further +3.1%.
 - Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
-- Image input was not tested with this build.
+- Image input was tested afterwards, see [Pictures](#pictures).
 - `hy4`, `batch.hsaco`, `dense.hsaco`, `experts.hsaco` and `prefill_v2.hsaco` must come from the same build.
 
 ### Faster 8-bit projections (2026-12-29)
@@ -366,7 +384,7 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 
 - Tested on `gfx1151` only. One request runs at a time; others wait.
 - Thinking is on or off. The levels low, medium, high and max gave the same output.
-- The setup here is text only, with a 524,288-token context. It uses about 97 GiB of GPU memory.
+- The setup here has a 524,288-token context.
 
 ## Credits
 
