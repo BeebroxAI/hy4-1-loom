@@ -71,12 +71,13 @@ http(s) links or paths on the server.
 
 | Picture | Tokens | Time to read the prompt |
 |---|---:|---:|
-| 1280x416 | 533 | 1.6 s |
-| 960x672 | 651 | 2.0 s |
-| 2048x2048 (the largest size used) | 4,160 | 33.7 s |
+| 1280x416 | 533 | 1.2 s |
+| 960x672 | 651 | 1.4 s |
+| 2048x2048 (the largest size used) | 4,160 | 8.2 s |
 
 - The picture encoder matches Project Maya's on six pictures: mean cosine similarity of the output rows 0.9999 or higher.
-- Eight picture prompts gave the same text with and without drafting. Maya's engine agreed on the content of all eight.
+- Eight picture prompts gave the same text with and without drafting.
+- On four pages of small print it answered 32 of 32 questions correctly.
 - Small print can be misread: on a full 2048x2048 page, this engine and Maya's both read `TURQ-5182` as `TURQO-5182`.
 - Text answers and drafted decode speed did not change with pictures on.
 - Video is refused. Tencent lists text and images as the model's inputs.

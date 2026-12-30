@@ -41,6 +41,15 @@ class VisionKernel(RowKernel):
             with self.when(self.expr(f'index.cmp ult, {self.t}, {self.const(width - full)} : index')):
                 yield self.bound(self.expr(f'index.add {self.const(full)}, {self.t} : index'), width)
 
+    def tiles(self, rows, width):
+        # vision_mm's input layout: tile of 16 rows, K/16, row, K%16.
+        self.view('out', f'{rows//16}x{width//16}x16x16', 'i16')
+
+    def tile(self, col):
+        c16 = self.const(16)
+        return [self.expr(f'index.{op} {v}, {c16} : index') for op, v in
+                (('div', self.b), ('div', col), ('rem', self.b), ('rem', col))]
+
     def block_sum(self, value):
         # hy4_vision.cu uses an XOR butterfly per wave, then adds wave
         # totals in order. Separate LDS slots keep the two norm passes apart.
@@ -70,7 +79,7 @@ def norm(layer):
     extra = dict(bias=DIM, out=None) if layer else {}
     k = VisionKernel('layernorm' if layer else 'rmsnorm', PATCHES, x=dims, norm=DIM, **extra)
     if layer:
-        k.view('out', dims, 'i16')
+        k.tiles(PATCHES, DIM)
 
     # Retain all four stripes plus the half-stripe in registers across the
     # reductions. Absent lanes contribute zero *after* mean subtraction too.
@@ -100,7 +109,7 @@ def norm(layer):
         w = k.load('norm', col)
         if layer:
             y = k.fp('fmaf', z, w, k.load('bias', col))
-            k.store(k.bf16(y), 'out', k.b, col)
+            k.store(k.bf16(y), 'out', *k.tile(col))
         else:
             k.store(k.fp('mulf', z, w), 'x', k.b, col)
 
@@ -167,7 +176,7 @@ def biased(op, width):
         buffers['out'] = None
     k = VisionKernel(op, rows, **buffers)
     if 'out' in buffers:
-        k.view('out', dims, 'i16')
+        k.tiles(rows, width)
     for col in k.columns(width):
         x = k.load('x', k.b, col)
         if op == 'patch':
@@ -177,7 +186,7 @@ def biased(op, width):
         if op == 'residual':
             k.store(k.fp('addf', k.load('h', k.b, col), x), 'h', k.b, col)
         elif 'out' in buffers:
-            k.store(k.bf16(gelu(k, x, op == 'gelu_erf')), 'out', k.b, col)
+            k.store(k.bf16(gelu(k, x, op == 'gelu_erf')), 'out', *k.tile(col))
         else:
             k.store(x, 'x', k.b, col)
     k.finish()
@@ -185,7 +194,7 @@ def biased(op, width):
 
 def merge():
     k = VisionKernel('merge', BLOCKS, x=f'{PATCHES}x{DIM}', shape=None, out=None)
-    k.view('out', f'{BLOCKS}x{DIM}x4', 'i16')
+    k.view('out', f'{BLOCKS//16}x{DIM//4}x16x4x4', 'i16')
     ow = k.output_width()
     by = k.expr(f'index.div {k.b}, {ow} : index')
     # Top left = 2 * (b + by * ow); bottom left is another 2 * ow patches.
@@ -199,7 +208,9 @@ def merge():
         values = [k.load('x', patch, col) for patch in src]
         packed = ', '.join(k.bf16(v) for v in values)
         vec = k.expr(f'vector.from_elements {packed} : vector<4xi16>')
-        k.emit(f'vector.store {vec}, %out_v[{k.b}, {col}, 0] : vector<4xi16>, {k.views["out"][0]}')
+        tile, row = (k.expr(f'index.{op} {k.b}, {k.const(16)} : index') for op in ('div', 'rem'))
+        part, quad = (k.expr(f'index.{op} {col}, {k.const(4)} : index') for op in ('div', 'rem'))
+        k.emit(f'vector.store {vec}, %out_v[{tile}, {part}, {row}, {quad}, 0] : vector<4xi16>, {k.views["out"][0]}')
     k.finish()
 
 
@@ -232,7 +243,6 @@ def place():
 if __name__ == '__main__':
     norm(layer=True)
     norm(layer=False)
-    biased('qkv_bias', 3 * DIM)
     biased('patch', DIM)
     biased('residual', DIM)
     biased('gelu_tanh', 4304)
