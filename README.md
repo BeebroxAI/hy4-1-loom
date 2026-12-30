@@ -246,6 +246,27 @@ Full 512K context, repeated with this build (one pass per build):
 - Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
 - The earlier run had no drafter loaded, so drafted decode is not compared here.
 
+### Fused prompt-reading kernels (2026-12-30)
+
+Hy4.1-flash, the build of 2026-12-29 against the new one, full 512K context, one pass per build:
+
+| From an empty cache | Before | With this change | Speed now |
+|---|---:|---:|---:|
+| Reading 131K tokens | 191.0 s | **175.3 s (+9.0%)** | 748 tok/s |
+| Reading 262K tokens | 389.5 s | **357.3 s (+9.0%)** | 734 tok/s |
+| Reading 523K tokens | 807.8 s | **741.2 s (+9.0%)** | 706 tok/s |
+| Decode at 523K without drafting, tok/s | 19.30 | 19.25 | |
+| Decode at 523K with drafting, list prompt, tok/s | 48.14 | 48.06 | |
+| Decode at 523K with drafting, thinking prompt, tok/s | 29.24 | 29.21 | |
+
+- The query and value projections now do the rotary split and the output gate themselves, and write packed input for the next projection.
+- Prompt steps that predict nothing stop after the last layer's cache and index writes.
+- The 5-bit expert gate, router, index query, mixing and sliding-window attention are faster too.
+- Two repeated tests at 131K, each with the previous build before and after, gave +5.4% and a further +3.1%.
+- Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+- Image input was not tested with this build.
+- `hy4`, `batch.hsaco`, `dense.hsaco`, `experts.hsaco` and `prefill_v2.hsaco` must come from the same build.
+
 ### Faster 8-bit projections (2026-12-29)
 
 | Reading a 131K-token prompt | Time | Tokens/s |
