@@ -372,7 +372,7 @@ struct Dispatch {
         // 4-tile score kernel consumes 128 pool groups per workgroup.
         if (extent == Size::Pools128) gx = rows, gy = ((pos + rows - 1) / 4 + 127) / 128, gz = 1;
         // Index screening: 8 rows and 2,048 pools per workgroup.
-        if (extent == Size::Pools2048) gx = rows / 8, gy = ((pos + rows - 1) / 4 + 2047) / 2048, gz = 1;
+        if (extent == Size::Pools2048) gx = (rows + 7) / 8, gy = ((pos + rows - 1) / 4 + 2047) / 2048, gz = 1;
         Ptr params[10];
         for (int i = 0; i < 10; ++i) params[i] = &args[i];
         check(hipModuleLaunchKernel(fn, gx, gy, gz, threads, 1, 1, 0, stream, params, nullptr), name.c_str());

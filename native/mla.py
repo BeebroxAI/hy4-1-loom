@@ -1,8 +1,7 @@
 """Emit HY4 absorbed MLA for a wave32 GPU."""
 
-import struct
 import dense
-from dense import quantize
+from dense import f32, frequency, quantize, turn
 import mix
 import swa_matrix
 
@@ -64,43 +63,11 @@ def position():
   %p = index.cast %pos : i32 to index''')
 
 
-def f32(x):
-    return struct.unpack('<f', struct.pack('<f', x))[0]
-
-
 def rotate(heads, pair_index='%tid'):
-    # The reference rounds theta_scale to float *before* raising it to the
-    # pair index. Retain the rounded product pos*freq and reduce by split 2pi
-    # to keep sin/cos accurate even for million-token positions.
-    step = f32((1e7 if heads == 32 else 1e4) ** (-1 / 32))
-    print('  %freq0 = scalar.constant 1.0 : f32')
-    for i in range(1, 32):
-        print(f'''  %idx{i} = index.constant {i} : index
-  %match{i} = index.cmp eq, {pair_index}, %idx{i} : index
-  %rate{i} = scalar.constant {f32(step ** i)} : f32
-  %freq{i} = scf.select %match{i}, %rate{i}, %freq{i-1} : f32''')
-    print('''  %posf = scalar.sitofp %pos : i32 to f32
-  %angle = scalar.mulf %posf, %freq31 : f32
-  %inv_tau = scalar.constant 0.15915494309189535 : f32
-  %tau_hi = scalar.constant 6.2831854820251465 : f32
-  %tau_lo = scalar.constant -1.748455600074497e-7 : f32
-  %half = scalar.constant 0.5 : f32
-  %cycles = scalar.fmaf %angle, %inv_tau, %half : f32
-  %n = scalar.fptosi %cycles : f32 to i32
-  %nf = scalar.sitofp %n : i32 to f32
-  %minus = scalar.negf %nf : f32
-  %remainder = scalar.fmaf %minus, %tau_hi, %angle : f32
-  %theta = scalar.fmaf %minus, %tau_lo, %remainder : f32
-  %cos = scalar.cosf<afn> %theta : f32
-  %sin = scalar.sinf<afn> %theta : f32
-  %a = vector.extract %pair[0] : vector<2xf32> -> f32
-  %b = vector.extract %pair[1] : vector<2xf32> -> f32
-  %bs = scalar.mulf %b, %sin : f32
-  %bc = scalar.mulf %b, %cos : f32
-  %mbs = scalar.negf %bs : f32
-  %ra = scalar.fmaf %a, %cos, %mbs : f32
-  %rb = scalar.fmaf %a, %sin, %bc : f32''')
-
+    frequency(heads, pair_index)
+    print('''  %a = vector.extract %pair[0] : vector<2xf32> -> f32
+  %b = vector.extract %pair[1] : vector<2xf32> -> f32''')
+    turn('%pos', '%a', '%b')
 
 
 def split(h):

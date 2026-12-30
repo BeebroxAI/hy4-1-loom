@@ -457,13 +457,19 @@ def kernel(fmt, gate, job, cached=False):
                 # The rounded float's bit pattern minus the bias bits is
                 # exactly the signed int8 code, including negative values.
                 print("""      %biasbits = scalar.bitcast %bias : f32 to i32
-      %signed = scalar.subi %bits, %biasbits : i32
-      %intzero = scalar.constant 0 : i32
-      %lower = scf.select %odd, %intzero, %signed : i32
-      %upper = scf.select %odd, %signed, %intzero : i32
-      %losum = kernel.subgroup.reduce<addi> %lower : i32
-      %hisum = kernel.subgroup.reduce<addi> %upper : i32
-      %lof = scalar.sitofp %losum : i32 to f32
+      %signed = scalar.subi %bits, %biasbits : i32""")
+                # Integer sums of each 16-lane half. The compiler expands a
+                # subgroup add into about a thousand instructions here.
+                total = '%signed'
+                print('      %wave32 = scalar.constant 32 : i32')
+                for d in (8, 4, 2, 1):
+                    print(f"""      %hop{d} = scalar.constant {d} : i32
+      %far{d}, %farok{d} = kernel.subgroup.shuffle<xor> {total}, %hop{d}, %wave32 : i32, i32, i32
+      %total{d} = scalar.addi {total}, %far{d} : i32""")
+                    total = f'%total{d}'
+                print("""      %hop16 = scalar.constant 16 : i32
+      %hisum, %hisumok = kernel.subgroup.shuffle<xor> %total1, %hop16, %wave32 : i32, i32, i32
+      %lof = scalar.sitofp %total1 : i32 to f32
       %hif = scalar.sitofp %hisum : i32 to f32""")
             print("""      scf.if %leader {
         view.store %scale, %scales[%tile, %bx, %pair, %reg] : f32, view<4608x48x2x8xf32>""")

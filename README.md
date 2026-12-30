@@ -237,6 +237,55 @@ Full 512K context, repeated with these kernels (one pass per build):
 
 - Logits were bit-identical at 64 positions after each of the three depths, all 26 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
 
+### Screened sparse index in decode (2026-12-29)
+
+Hy4.1-flash with a 262K-token context, previous build before and after the new one:
+
+| | Before | New build | After | Gain |
+|---|---:|---:|---:|---:|
+| Decode without drafting, ms per token | 52.08 | **50.12** | 52.06 | +3.9% |
+| Decode with drafting, ms per token | 34.83 | **33.99** | 34.91 | +2.5% |
+| Reading the 262K-token prompt | 394.6 s | **388.3 s** | 395.0 s | +1.6% |
+
+- Decode and draft checks now screen the index too, from position 98,304. At 65,536 it was slower in kernel tests with one to six tokens.
+- Logits were bit-identical at every compared position, and all generated text was the same.
+- `hy4` and `indexer.hsaco` must come from the same build.
+
+Full 512K context, repeated with this build (one pass per build):
+
+| From an empty cache | Before | With this change |
+|---|---:|---:|
+| Reading 131K tokens | 191.1 s | 191.0 s |
+| Reading 262K tokens | 395.2 s | **389.5 s (+1.5%)** |
+| Reading 523K tokens | 819.0 s | **807.8 s (+1.4%)** |
+| Decode at 131K without drafting, tok/s | 19.89 | **20.18 (+1.5%)** |
+| Decode at 262K without drafting, tok/s | 19.16 | **19.90 (+3.9%)** |
+| Decode at 523K without drafting, tok/s | 17.92 | **19.30 (+7.7%)** |
+
+- Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+- The earlier run had no drafter loaded, so drafted decode is not compared here.
+
+### Fused prompt-reading kernels (2026-12-30)
+
+Hy4.1-flash, the build of 2026-12-29 against the new one, full 512K context, one pass per build:
+
+| From an empty cache | Before | With this change | Speed now |
+|---|---:|---:|---:|
+| Reading 131K tokens | 191.0 s | **175.3 s (+9.0%)** | 748 tok/s |
+| Reading 262K tokens | 389.5 s | **357.3 s (+9.0%)** | 734 tok/s |
+| Reading 523K tokens | 807.8 s | **741.2 s (+9.0%)** | 706 tok/s |
+| Decode at 523K without drafting, tok/s | 19.30 | 19.25 | |
+| Decode at 523K with drafting, list prompt, tok/s | 48.14 | 48.06 | |
+| Decode at 523K with drafting, thinking prompt, tok/s | 29.24 | 29.21 | |
+
+- The query and value projections now do the rotary split and the output gate themselves, and write packed input for the next projection.
+- Prompt steps that predict nothing stop after the last layer's cache and index writes.
+- The 5-bit expert gate, router, index query, mixing and sliding-window attention are faster too.
+- Two repeated tests at 131K, each with the previous build before and after, gave +5.4% and a further +3.1%.
+- Logits were bit-identical at 64 positions after each of the three depths, all 36 generated texts were the same, and 12 of 12 facts hidden in the prompt were found.
+- Image input was not tested with this build.
+- `hy4`, `batch.hsaco`, `dense.hsaco`, `experts.hsaco` and `prefill_v2.hsaco` must come from the same build.
+
 ### Faster 8-bit projections (2026-12-29)
 
 | Reading a 131K-token prompt | Time | Tokens/s |
@@ -286,9 +335,9 @@ Added since then:
 | `HY4_NATIVE_IX_T2=1` | Sparse-attention index scoring that shares each query read |
 | `HY4_NATIVE_SPARSE_WMMA=1`, `HY4_NATIVE_SWA_SP=1` | Matrix-unit sparse attention, and sliding-window attention with prepared queries |
 | `HY4_NATIVE_PREFILL_V2=1` | Three more kernels, bit-identical to the ones they replace |
-| `HY4_NATIVE_IX_SCREEN=65536` | Screens the sparse index from this prompt position; `0` turns it off, needs `HY4_NATIVE_IX_T2=1` |
+| `HY4_NATIVE_IX_SCREEN=65536` | Screens the sparse index from this prompt position, and in decode from 98,304 or this position if higher; `0` turns it off, needs `HY4_NATIVE_IX_T2=1` |
 
-Any variable can be set to `0` before starting (for example `HY4_NATIVE_PREFILL_V2=0 ./serve.sh`, or `Environment=` in a systemd drop-in). They only touch prompt tiles; the decode and drafting kernels are unchanged.
+Any variable can be set to `0` before starting (for example `HY4_NATIVE_PREFILL_V2=0 ./serve.sh`, or `Environment=` in a systemd drop-in). Only `HY4_NATIVE_IX_SCREEN` also affects decode; the others only touch prompt tiles.
 
 ## Quality
 
