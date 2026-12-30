@@ -1,7 +1,7 @@
 {
   "exe": "@ROOT@/build/native/hy4",
   "args": ["--frontend", "--pack", "@MODEL@/hy4-1-loom", "--max-context", "524288", "--dfly2-b6", "@ROOT@/build/dfly2-b6",
-           "--draft", "5", "--draft-floor", "0.45", "--prefix-floor", "0.35"],
+           "--draft", "5", "--draft-floor", "0.45", "--prefix-floor", "0.35", "--vision"],
   "cwd": "@ROOT@/build/project-maya",
   "tokenizer": "@MODEL@/hy4-1-loom/tokenizer",
   "model_name": "HY4-1-loom",
