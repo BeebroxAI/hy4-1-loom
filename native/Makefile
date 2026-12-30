@@ -32,8 +32,8 @@ $(OUT)/indexer.loom: indexer.py index_tiles.py index_screen.py ix_select.py | $(
 	(python3 indexer.py && python3 index_tiles.py && python3 index_screen.py) > $@
 $(OUT)/mla.loom: mla.py sparse_wmma.py swa_sp.py | $(OUT)
 	(python3 mla.py && python3 sparse_wmma.py && python3 swa_sp.py) > $@
-$(OUT)/prefill_v2.loom: ix_blocked.py ix_select.py swa_packed.py dense.py | $(OUT)
-	(python3 ix_blocked.py 1 4 && python3 ix_select.py && python3 swa_packed.py) > $@
+$(OUT)/prefill_v2.loom: ix_select.py swa_packed.py dense.py | $(OUT)
+	(python3 ix_select.py && python3 swa_packed.py) > $@
 
 $(OUT)/%.loom: %.py | $(OUT)
 	python3 $< > $@

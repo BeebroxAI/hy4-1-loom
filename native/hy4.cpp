@@ -107,7 +107,8 @@ class Decoder {
     Layer* layers = banks[0];
     struct Plan {
         std::vector<Dispatch> ops;
-        size_t rows[4]{}, head = 0;
+        // Without a prediction, nothing reads what follows the last KV and pool write.
+        size_t rows[4]{}, commit = 0, head = 0;
     };
     struct Plans {
         Plan single, prefill[prefillWidths.size()];
@@ -309,6 +310,8 @@ class Decoder {
     static constexpr size_t matrixBytes = 2048+(batch+512)*48*16*36;
     static constexpr unsigned projectionRows = 1024;
     Ptr matrixW = gpu.alloc(matrixBytes), matrixX = gpu.alloc(projectionRows*32768), matrixD = gpu.alloc(projectionRows*1024*4);
+    // Activations that one matrix projection hands straight to the next.
+    Ptr handX = gpu.alloc(projectionRows*16384), handD = gpu.alloc(projectionRows*512*4);
     Ptr shared = field(6144), routed = slice(shared, 3072);
     // Only verification needs simultaneous vocabulary rows. Cold prefill
     // computes one last-row distribution regardless of the input width.
@@ -584,6 +587,33 @@ class Decoder {
         if (buffer == logits) return static_cast<float*>(logits) + (slot % (maxDraft+1))*vocab;
         return static_cast<char*>(buffer) + slot * strides.at(buffer);
     }
+    // Input and output attention panels need no layout pass.
+    static bool directPanel(const Dispatch& op) {
+        const unsigned k = op.projectionK, n = op.projectionN*op.projectionHeads;
+        return (k==3072 && (n==9792 || n==17984)) || k==8192 || k==16384;
+    }
+    static bool matrixWidth(const Dispatch& op, unsigned width) {
+        return op.projectionK && width >= (directPanel(op) ? 32u : 96u);
+    }
+    // The same panel is used by decode and verification. Others are laid out in scratch.
+    Ptr matrixWeights(Plan& dest, const Dispatch& op, Ptr scratchW) {
+        if (directPanel(op)) return op.args[0];
+        const unsigned k = op.projectionK, h = op.projectionHeads, n = op.projectionN*h;
+        require(k*h<=32768 && n*(k/32+1)*34 <= matrixBytes/2, "WMMA projection exceeds scratch");
+        const unsigned span = k==192 ? 2 : 8;
+        const string layout = "wmma_weights_" + op.name;
+        dest.ops.push_back({gpu.resolve(layout), k/(32*span), n/(256/span), 256, Size::Fixed, {op.args[0], scratchW}, layout});
+        return scratchW;
+    }
+    void matrixProject(Plan& dest, const Dispatch& op, unsigned width, unsigned rows, unsigned base, Ptr packed, Ptr codes, Ptr steps) {
+        const unsigned k = op.projectionK, h = op.projectionHeads, n = op.projectionN*h;
+        const bool u18 = q8U18 && rows == 1024 && ((k == 3072 && (n == 17984 || n == 9792)) || (k == 16384 && n == 3072));
+        const string shape = to_string(k) + "_" + to_string(n);
+        const bool tail = width%128 && k*n > 32*1024*1024;
+        const string name = u18 ? "w2_u18_" + shape : string(tail ? "wmma_tail_" : "wmma_") + (h>1 ? op.name : "qmv_" + shape);
+        dest.ops.push_back({gpu.resolve(name), u18 ? 4u : k==192 ? n/128 : n/32, u18 ? n/32 : rows/32, 256, Size::Fixed,
+                            {packed, codes, steps, row(op.args[3],base)}, name});
+    }
     void tile(const Plan& source, Plan& dest, unsigned width, bool verify = false,
               bool shortWindow = false, bool saturated = false, unsigned split = 0, unsigned sparseMask = 0) {
         const bool wide = width >= 32;
@@ -648,7 +678,7 @@ class Decoder {
                 dest.ops.push_back({gpu.resolve("hy4_ix_dense"),8,1,256,Size::Fixed,
                                     {row(input,s),row(keys,s)},"hy4_ix_dense",s});
         }
-        size_t first = 0;
+        size_t first = 0, tiledInput = 0;   // projection whose input is already packed
         for (int section = 0; section <= 4 + int(verify); ++section) {
             const size_t end = section < 4 ? source.rows[section] : section == 4 ? source.head : source.ops.size();
             for (size_t i = first; i < end; ++i) {
@@ -667,37 +697,49 @@ class Decoder {
                     name.starts_with("split_") || name.starts_with("gate_") ||
                     attention || name.starts_with("store_") || name == "ix_pair" || name.starts_with("short_") ||
                     name.starts_with("swiglu_") || name == "route_pack" || name == "reduce_experts";
-                independent |= name.starts_with("hy4_engram_");
+                independent |= name.starts_with("hy4_engram_") || name == "embed";
                 if (!gemv && !independent && !pool && !denseKeys && !sparseIndex) continue;
                 for (unsigned slot = 0; slot < width; ++slot) emit(first, i, slot);
-                const unsigned k = op.projectionK, h = op.projectionHeads, n = op.projectionN*h;
-                // Input and output attention panels need no layout pass.
-                const bool direct = (k==3072 && (n==9792 || n==17984)) || k==8192 || k==16384;
-                if (k && width >= (direct ? 32u : 96u)) {
-                    require(k*h<=32768 && n*(k/32+1)*34 <= matrixBytes, "WMMA projection exceeds scratch");
-                    const string pack = "wmma_pack_" + to_string(k*h);
-                    const bool tail = width%128 && k*n > 32*1024*1024;
-                    const string project = string(tail ? "wmma_tail_" : "wmma_") +
-                        (h>1 ? name : "qmv_" + to_string(k) + "_" + to_string(n));
-                    // The same panel is used by decode and verification.
-                    Ptr packed = direct ? op.args[0] : matrixW;
-                    if (!direct) {
-                        const unsigned span = k==192 ? 2 : 8;
-                        const string layout = "wmma_weights_" + name;
-                        dest.ops.push_back({gpu.resolve(layout), k/(32*span), n/(256/span), 256, Size::Fixed,
-                                            {op.args[0], matrixW}, layout});
-                    }
+                if (matrixWidth(op, width)) {
+                    // Two projections write activations of a later one: queries
+                    // (split) and values (gate). Those chains run a slab at a time.
+                    const bool fuse = !verify && i+2 < end && matrixWidth(source.ops[i+2], width) &&
+                        (source.ops[i+1].name.starts_with("split_") || source.ops[i+1].name.starts_with("gate_"));
+                    const Ptr packed = matrixWeights(dest, op, matrixW);
+                    const Dispatch* mid = fuse ? &source.ops[i+1] : nullptr;
+                    const Dispatch* next = fuse ? &source.ops[i+2] : nullptr;
+                    const Ptr packed2 = fuse ? matrixWeights(dest, *next, static_cast<char*>(matrixW) + matrixBytes/2) : nullptr;
                     // Reuse a single weight layout across all 1024-row slabs.
-                    unsigned rows = std::min(width, projectionRows);
+                    const unsigned rows = std::min(width, projectionRows);
+                    const bool ready = tiledInput && tiledInput == i;
                     for (unsigned base=0; base<width; base+=rows) {
-                        dest.ops.push_back({gpu.resolve(pack), k*h/256, rows/32, 256, Size::Fixed,
+                        const unsigned inputs = op.projectionK*op.projectionHeads;
+                        const string pack = "wmma_pack_" + to_string(inputs);
+                        const Ptr codes = ready ? row(op.args[1],base) : matrixX, steps = ready ? row(op.args[2],base) : matrixD;
+                        if (!ready) dest.ops.push_back({gpu.resolve(pack), inputs/256, rows/32, 256, Size::Fixed,
                                             {row(op.args[1],base), row(op.args[2],base), matrixX, matrixD}, pack});
-                        const bool u18 = q8U18 && rows == 1024 &&
-                            ((k == 3072 && (n == 17984 || n == 9792)) || (k == 16384 && n == 3072));
-                        const string projectUse = u18 ? "w2_u18_" + to_string(k) + "_" + to_string(n) : project;
-                        dest.ops.push_back({gpu.resolve(projectUse), u18 ? 4u : k==192 ? n/128 : n/32, u18 ? n/32 : rows/32, 256, Size::Fixed,
-                                            {packed, matrixX, matrixD, row(op.args[3],base)}, projectUse});
+                        if (!fuse) {
+                            matrixProject(dest, op, width, rows, base, packed, codes, steps);
+                            continue;
+                        }
+                        const bool split = mid->name.starts_with("split_");
+                        const string name = string(split ? "wmma_split_" : "wmma_gate_") + op.name;
+                        Dispatch cmd{gpu.resolve(name), op.projectionN*op.projectionHeads/32, rows/32, 256, Size::Fixed,
+                                     {packed, codes, steps}, name};
+                        if (split) {
+                            cmd.args[3] = row(mid->args[4],base);
+                            cmd.args[4] = row(mid->args[3],base);
+                            cmd.args[5] = handX;
+                            cmd.args[6] = handD;
+                        } else {
+                            cmd.args[3] = row(mid->args[1],base);
+                            cmd.args[4] = handX;
+                            cmd.args[5] = handD;
+                        }
+                        dest.ops.push_back(std::move(cmd));
+                        matrixProject(dest, *next, width, rows, base, packed2, handX, handD);
                     }
+                    if (fuse) i += 2;
                     first = i+1;
                     continue;
                 }
@@ -707,8 +749,11 @@ class Decoder {
                     if (split) {
                         if (sparseMask & 1) emit(i,i+3,0,split);
                         if (sparseMask & 2) emit(i,i+3,split,width-split);
-                    } else for (unsigned base = 0; base < width; base += attentionRows)
-                        emit(i, i+3, base, std::min(attentionRows, width-base));
+                    } else {
+                        emit(i, i+1, 0, width);
+                        for (unsigned base = 0; base < width; base += attentionRows)
+                            emit(i+1, i+3, base, std::min(attentionRows, width-base));
+                    }
                     i += 2;
                     first = i+1;
                     continue;
@@ -720,9 +765,11 @@ class Decoder {
                             dest.ops.push_back({gpu.resolve("batched_values_sp_64"),width+511,1,512,Size::Fixed,
                                                 {input,op.args[2],matrixW},"batched_values_sp_64"});
                             if (v2) {
-                                dest.ops.push_back({gpu.resolve("batched_matrix_pack_sp_64"),4,1,512,Size::Fixed,
-                                                    {absorbed,rope,op.args[2],input,matrixW,op.args[5],q,d},
-                                                    "batched_matrix_pack_sp_64",0,width});
+                                // Write the value projection's packed input directly.
+                                tiledInput = i+2 < end && matrixWidth(source.ops[i+2], width) ? i+2 : 0;
+                                const string name = tiledInput ? "batched_matrix_tile_sp_64" : "batched_matrix_pack_sp_64";
+                                dest.ops.push_back({gpu.resolve(name),4,1,512,Size::Fixed,
+                                                    {absorbed,rope,op.args[2],input,matrixW,op.args[5],q,d},name,0,width});
                                 ++i;
                                 first = i+1;
                                 continue;
@@ -809,19 +856,29 @@ class Decoder {
                     first = i+1;
                     continue;
                 }
+                // The residual update writes 0.4 MB a row that the next mix reads
+                // back. Alternate them while those rows are still in cache.
+                const unsigned mixRows = 256;
+                if (!verify && width > mixRows && (name == "mix_post_hc" || name == "mix_post_ffn_hc") && i+1 < end &&
+                    (source.ops[i+1].name == "mix_pre" || source.ops[i+1].name == "mix_packed")) {
+                    for (unsigned base = 0; base < width; base += mixRows) for (size_t j : {i, i+1}) {
+                        auto& part = dest.ops.emplace_back(source.ops[j]);
+                        for (auto& arg : part.args) if (strides.contains(arg)) arg = row(arg, base);
+                        part.rows = std::min(mixRows, width-base);
+                    }
+                    first = ++i + 1;
+                    continue;
+                }
                 auto& cmd = dest.ops.emplace_back(op);
-                if (wide && name=="bfmv_3072_512") {
-                    cmd.name = "bfmv_router";
+                if (wide && (name=="bfmv_3072_512" || (v2 && name=="bfmv_1024_2048"))) {
+                    // Wide steps are multiples of 32 rows; eight share a wave.
+                    const bool router = name=="bfmv_3072_512";
+                    cmd.name = router ? "bfmv_router" : "bfmv_ix_blocked";
                     cmd.fn = gpu.resolve(cmd.name);
-                    cmd.x = 32;
-                    cmd.rows = width/4;
-                } else if (v2 && width%4==0 && name=="bfmv_1024_2048") {
-                    cmd.name = "bfmv_ix_c1_u4";
-                    cmd.fn = gpu.resolve(cmd.name);
-                    cmd.x = 512;
+                    cmd.x = router ? 16 : 64;
                     cmd.y = 1;
                     cmd.threads = 128;
-                    cmd.rows = width/4;
+                    cmd.rows = width/8;
                 } else if (gemv) {
                     cmd.name = (wide ? "wide_" : "b" + to_string(width) + "_") + name;
                     if (wide) {
@@ -865,6 +922,9 @@ class Decoder {
             if (section == 4) dest.head = dest.ops.size();
         }
         if (!verify) emit(source.head, source.ops.size(), width - 1);
+        dest.commit = std::find_if(dest.ops.rbegin(), dest.ops.rend(), [](const Dispatch& op) {
+            return op.name.starts_with("store_") || op.name.starts_with("hy4_ix_pool");
+        }).base() - dest.ops.begin();
     }
 
     // The correction query reads only committed trunk positions. The local
@@ -1165,7 +1225,7 @@ public:
         auto& plans = pos + rows <= 128 ? shortContext[active] : pos < indexedLimit ? early[active] : sparse[active];
         auto& current = !tiled ? plans.single : verify ? plans.verify[rows-2] :
                         plans.prefill[std::lower_bound(prefillWidths.begin(), prefillWidths.end(), rows) - prefillWidths.begin()];
-        const size_t count = predict ? current.ops.size() : current.head;
+        const size_t count = predict ? current.ops.size() : tiled ? current.commit : current.head;
         // Optional one-shot event breakdown during warm-up, never timed samples.
         std::vector<hipEvent_t> events;
         const std::string_view wanted = profile ? profile : "";
@@ -1184,7 +1244,17 @@ public:
             for (size_t i = start; i < end; ++i) {
                 if (!events.empty()) check(hipEventRecord(events[i], gpu.stream), "profile start");
                 auto& cmd = current.ops[i];
-                if (images && cmd.name == "embed" && staging.host[cmd.slot].token == vision->pad) continue;
+                if (images && cmd.name == "embed") {
+                    // Picture rows are already in place.
+                    for (unsigned s = cmd.slot; s < cmd.slot+cmd.rows; ++s) if (staging.host[s].token != vision->pad) {
+                        Dispatch one = cmd;
+                        one.rows = 1;
+                        one.args[1] = row(input,s);
+                        one.args[2] = row(x,s);
+                        one.launch(gpu.stream, pos);
+                    }
+                    continue;
+                }
                 if (padding && i>=current.head) {
                     // Rebase just the five single-row head operations. Keep
                     // logits, the sampled token and B6 taps on the real slot.

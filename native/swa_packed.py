@@ -8,6 +8,8 @@ pack_32768 launch with an LDS-resident epilogue using the identical arithmetic
 (block max/127, zero-scale guard, +12582912.0 round-to-nearest-even, low byte).
 """
 
+import dense
+
 PREFILL_ROWS = 4096
 
 
@@ -161,11 +163,15 @@ def emit_values(tag, vpitch):
     end()
 
 
-def emit_matrix_pack(tag, vpitch, ppitch):
-    begin(f'matrix_pack_{tag}', 64, (4, 1), 512, batched=True,
+def emit_matrix_pack(tag, vpitch, ppitch, tiled=False):
+    begin(f'matrix_{"tile" if tiled else "pack"}_{tag}', 64, (4, 1), 512, batched=True,
           qabs='64x512xf32', rope='64x64xf32', cache='4608x576xf16',
-          state='2xi32', values=None, sinks='64xf32', qout='32768xi8', dout='1024xf32')
+          state='2xi32', values=None, sinks='64xf32', qout=None if tiled else '32768xi8', dout=None if tiled else '1024xf32')
     position()
+    if tiled:
+        dense.packed_token(1024)
+        print('''  %qoutv = buffer.view %qout[%ptcodes] : buffer -> view<1024x32x32xi8>
+  %doutv = buffer.view %dout[%ptscales] : buffer -> view<1024x2x2x8xf32>''')
     print("""  %c16 = index.constant 16 : index
   %c511 = index.constant 511 : index
   %ring = index.constant 4608 : index
@@ -300,13 +306,17 @@ def emit_matrix_pack(tag, vpitch, ppitch):
   %round{b} = scalar.addf %norm{b}, %bias : f32
   %bits{b} = scalar.bitcast %round{b} : f32 to i32
   %code{b} = scalar.trunci %bits{b} : i32 to i8
-  %qcol{b} = index.madd %hid, %c512, %cidx{b} : index
-  view.store %code{b}, %qoutv[%qcol{b}] : i8, view<32768xi8>
-  %first{b} = index.cmp eq, %lane, %c0 : index
+  %bc{b} = index.constant {b} : index
+  %didx{b} = index.madd %hid, %c16, %bc{b} : index""")
+        if tiled:
+            print(f"  view.store %code{b}, %qoutv[%didx{b}, %ptlocal, %lane] : i8, view<1024x32x32xi8>")
+        else:
+            print(f"""  %qcol{b} = index.madd %hid, %c512, %cidx{b} : index
+  view.store %code{b}, %qoutv[%qcol{b}] : i8, view<32768xi8>""")
+        where, view = (f'%didx{b}, %ptstrip, %ptparity, %ptreg', '1024x2x2x8xf32') if tiled else (f'%didx{b}', '1024xf32')
+        print(f"""  %first{b} = index.cmp eq, %lane, %c0 : index
   scf.if %first{b} {{
-    %bc{b} = index.constant {b} : index
-    %didx{b} = index.madd %hid, %c16, %bc{b} : index
-    view.store %scl{b}, %doutv[%didx{b}] : f32, view<1024xf32>
+    view.store %scl{b}, %doutv[{where}] : f32, view<{view}>
   }}""")
     end()
 
@@ -314,3 +324,4 @@ def emit_matrix_pack(tag, vpitch, ppitch):
 if __name__ == '__main__':
     emit_values('sp', 4640)
     emit_matrix_pack('sp', 4640, 528)
+    emit_matrix_pack('sp', 4640, 528, tiled=True)

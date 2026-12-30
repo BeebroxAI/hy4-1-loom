@@ -44,7 +44,7 @@ int main(int argc, char** argv) try {
             for (unsigned i=0;i<count;++i)
                 check(hipMemcpy(static_cast<float*>(act)+stride*i,dx.data()+i*1024,3072*4,hipMemcpyHostToDevice),"router input");
             Dispatch ref{d.resolve("bfmv_3072_512"),128,1,128,Size::Fixed,{weights,act,y},"bfmv_3072_512",0,count};
-            Dispatch tile{d.resolve("bfmv_router"),32,1,128,Size::Fixed,{weights,act,y},"bfmv_router",0,count/4};
+            Dispatch tile{d.resolve("bfmv_router"),16,1,128,Size::Fixed,{weights,act,y},"bfmv_router",0,count/8};
             auto capture=[&](Dispatch& cmd, auto& dst) {
                 check(hipMemsetAsync(y,0xff,count*stride*4,d.stream),"poison scores");
                 cmd.launch(d.stream,0);d.finish();

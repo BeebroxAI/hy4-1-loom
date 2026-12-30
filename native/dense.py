@@ -1,5 +1,7 @@
 """Fixed-shape HY4 GEMVs: GGUF embedding, planar Q8_0 and F32/BF16 projections."""
 
+import struct
+
 PREFILL_ROWS = 4096  # Engram::batch in engram.hpp
 WIDE_ROWS = (32, 64, 96, 128, 192, 224, 256, 320, 352, 384, 448, 480, 512, 640, 768, 896, 1024, 2048, 4096)
 # (innermost input width, output rows). Shared and routed latent projections
@@ -20,7 +22,7 @@ DRAFT_Q8 = ((3072, 1024), (3072, 576), (3072, 8192), (3072, 9216), (9216, 3072))
 
 
 def begin(name, buffers, groups, threads=128, *, tokens_per_group=1):
-    batched = name.startswith(('pack_', 'fmv_', 'bfmv_'))
+    batched = name == 'embed' or name.startswith(('pack_', 'fmv_', 'bfmv_'))
     args = ', '.join(f'%{arg}: buffer' for arg in buffers.split())
     print(f'''kernel.def export("{name}") @{name}() {{
   %groups = index.constant {groups} : index
@@ -101,7 +103,9 @@ def store(n, value, leader='%leader', row='%row'):
 
 def embed():
     begin('embed', 'w state x', 24)
-    print('''  %sv = buffer.view %state[%off] : buffer -> view<2xi32>
+    print('''  %statebytes = index.constant 6464 : offset
+  %soff = index.scale %tokenrow, %statebytes : index, offset -> offset
+  %sv = buffer.view %state[%soff] : buffer -> view<2xi32>
   %id = view.load %sv[1] : view<2xi32> -> i32
   %token0 = index.cast %id : i32 to index
   %token = index.assume %token0 [range(%token0, 0, 120831)] : index
@@ -116,7 +120,7 @@ def embed():
   %byte = index.add %lane, %two : index
   %wv = buffer.view %w[%off] : buffer -> view<120832x96x34xi8>
   %dv = buffer.view %w[%off] : buffer -> view<120832x96x17xf16>
-  %xv = buffer.view %x[%off] : buffer -> view<4x3072xf32>
+  %xv = buffer.view %x[%foff] : buffer -> view<4x3072xf32>
   %half = view.load %dv[%token, %block, 0] : view<120832x96x17xf16> -> f16
   %code = view.load %wv[%token, %block, %byte] : view<120832x96x34xi8> -> i8
   %scale = scalar.extf %half : f16 to f32
@@ -334,45 +338,51 @@ def qmv_body(k, n, heads, threads, depth, palette, group='%wg', *, shared=False)
         store(total, result, row='%outrow' if direct else '%row')
 
 
-def router():
-    # Four tokens and four experts per wave. Keep the original per-lane
-    # FMA order and descending XOR tree: a BF16 GEMM can change top-16 ties.
-    begin('bfmv_router', 'w x y', 32, 128, tokens_per_group=4)
-    rows(128, 32, output=None)
-    print("""  %four = index.constant 4 : index
-  %base_t = index.mul %tokenrow, %four : index
-  %base_c = index.mul %row, %four : index
+def blocked_bf16(name, n, k, tokens=8, cols=8):
+    # Eight tokens and eight rows per wave share their loads. Keep the original
+    # per-lane FMA order and descending XOR tree: a BF16 GEMM can change ties.
+    begin(name, 'w x y', n//(4*cols), 128, tokens_per_group=tokens)
+    rows(n//cols, 32, output=None)
+    print(f"""  %nt = index.constant {tokens} : index
+  %nc = index.constant {cols} : index
+  %four = index.constant 4 : index
+  %base_t = index.mul %tokenrow, %nt : index
+  %base_c = index.mul %row, %nc : index
   %start = index.mul %lane, %four : index
-  %end = index.constant 3072 : index
+  %end = index.constant {k} : index
   %step = index.constant 128 : index
-  %wv = buffer.view %w[%off] : buffer -> view<512x3072xi16>
+  %wv = buffer.view %w[%off] : buffer -> view<{n}x{k}xi16>
   %xv = buffer.view %x[%off] : buffer -> view<4096x32768xf32>
   %yv = buffer.view %y[%off] : buffer -> view<4096x32768xf32>
   %shift = scalar.constant 16 : i32
   %mask = scalar.constant -65536 : i32""")
-    for i in range(4):
-        print(f"""  %j{i} = index.constant {i} : index
-  %t{i} = index.add %base_t, %j{i} : index
-  %c{i} = index.add %base_c, %j{i} : index""")
-    tags = [f'{t}_{c}' for t in range(4) for c in range(4)]
+    for i in range(max(tokens, cols)):
+        print(f'  %j{i} = index.constant {i} : index')
+    for i in range(tokens):
+        print(f'  %t{i} = index.add %base_t, %j{i} : index')
+    for i in range(cols):
+        print(f'  %c{i} = index.add %base_c, %j{i} : index')
+    tags = [f'{t}_{c}' for t in range(tokens) for c in range(cols)]
     dst = ', '.join('%acc'+s for s in tags)
     args = ', '.join(f'%cur{s} = %zf : f32' for s in tags)
     types = ', '.join('f32' for _ in tags)
     print(f'  {dst} = scf.for %i = [%start to %end step %step]({args}) -> ({types}) {{')
-    for i in range(4):
-        print(f"""    %w{i} = vector.load %wv[%c{i}, %i] : view<512x3072xi16> -> vector<4xi16>
-    %x{i} = vector.load %xv[%t{i}, %i] : view<4096x32768xf32> -> vector<4xf32>
-    %bits{i} = vector.bitcast %w{i} : vector<4xi16> to vector<2xi32>""")
+    for c in range(cols):
+        print(f"""    %w{c} = vector.load %wv[%c{c}, %i] : view<{n}x{k}xi16> -> vector<4xi16>
+    %bits{c} = vector.bitcast %w{c} : vector<4xi16> to vector<2xi32>""")
+    for t in range(tokens):
+        print(f'    %x{t} = vector.load %xv[%t{t}, %i] : view<4096x32768xf32> -> vector<4xf32>')
     for j in range(4):
-        for i in range(4):
+        for c in range(cols):
             if not j % 2:
-                print(f'    %pair{i}_{j//2} = vector.extract %bits{i}[{j//2}] : vector<2xi32> -> i32')
+                print(f'    %pair{c}_{j//2} = vector.extract %bits{c}[{j//2}] : vector<2xi32> -> i32')
             op, arg = ('andi', '%mask') if j%2 else ('shli', '%shift')
-            print(f"""    %u{i}_{j} = scalar.{op} %pair{i}_{j//2}, {arg} : i32
-    %b{i}_{j} = scalar.bitcast %u{i}_{j} : i32 to f32
-    %a{i}_{j} = vector.extract %x{i}[{j}] : vector<4xf32> -> f32""")
-        for t in range(4):
-            for c in range(4):
+            print(f"""    %u{c}_{j} = scalar.{op} %pair{c}_{j//2}, {arg} : i32
+    %b{c}_{j} = scalar.bitcast %u{c}_{j} : i32 to f32""")
+        for t in range(tokens):
+            print(f'    %a{t}_{j} = vector.extract %x{t}[{j}] : vector<4xf32> -> f32')
+        for t in range(tokens):
+            for c in range(cols):
                 s = f'{t}_{c}'
                 prev = f'%p{j-1}_{s}' if j else '%cur'+s
                 print(f'    %p{j}_{s} = scalar.fmaf %b{c}_{j}, %a{t}_{j}, {prev} : f32')
@@ -380,7 +390,7 @@ def router():
     sums = [reduce_sum('%acc'+s,32,'fold'+s+'_') for s in tags]
     print('  scf.if %leader {')
     for i, value in enumerate(sums):
-        print(f'    view.store {value}, %yv[%t{i//4}, %c{i%4}] : f32, view<4096x32768xf32>')
+        print(f'    view.store {value}, %yv[%t{i//cols}, %c{i%cols}] : f32, view<4096x32768xf32>')
     print('  }')
     end()
 
@@ -540,9 +550,78 @@ def quantize(heads, count, col, value, width=1, *, head='%bx'):
   view.store %code{i}, %codesv[{head}, {col}, {i}] : i8, view<{heads}x{count//width}x{width}xi8>''')
 
 
+def f32(x):
+    return struct.unpack('<f', struct.pack('<f', x))[0]
+
+
+def frequency(heads, pair_index):
+    # The reference rounds theta_scale to float *before* raising it to the
+    # pair index.
+    step = f32((1e7 if heads == 32 else 1e4) ** (-1 / 32))
+    print('  %freq0 = scalar.constant 1.0 : f32')
+    for i in range(1, 32):
+        print(f'''  %idx{i} = index.constant {i} : index
+  %match{i} = index.cmp eq, {pair_index}, %idx{i} : index
+  %rate{i} = scalar.constant {f32(step ** i)} : f32
+  %freq{i} = scf.select %match{i}, %rate{i}, %freq{i-1} : f32''')
+    print('''  %inv_tau = scalar.constant 0.15915494309189535 : f32
+  %tau_hi = scalar.constant 6.2831854820251465 : f32
+  %tau_lo = scalar.constant -1.748455600074497e-7 : f32
+  %turnhalf = scalar.constant 0.5 : f32''')
+
+
+def turn(pos, a, b, t=''):
+    # Retain the rounded product pos*freq and reduce by split 2pi to keep
+    # sin/cos accurate even for million-token positions.
+    print(f'''  %posf{t} = scalar.sitofp {pos} : i32 to f32
+  %angle{t} = scalar.mulf %posf{t}, %freq31 : f32
+  %cycles{t} = scalar.fmaf %angle{t}, %inv_tau, %turnhalf : f32
+  %n{t} = scalar.fptosi %cycles{t} : f32 to i32
+  %nf{t} = scalar.sitofp %n{t} : i32 to f32
+  %minus{t} = scalar.negf %nf{t} : f32
+  %remainder{t} = scalar.fmaf %minus{t}, %tau_hi, %angle{t} : f32
+  %theta{t} = scalar.fmaf %minus{t}, %tau_lo, %remainder{t} : f32
+  %cos{t} = scalar.cosf<afn> %theta{t} : f32
+  %sin{t} = scalar.sinf<afn> %theta{t} : f32
+  %bs{t} = scalar.mulf {b}, %sin{t} : f32
+  %bc{t} = scalar.mulf {b}, %cos{t} : f32
+  %mbs{t} = scalar.negf %bs{t} : f32
+  %ra{t} = scalar.fmaf {a}, %cos{t}, %mbs{t} : f32
+  %rb{t} = scalar.fmaf {a}, %sin{t}, %bc{t} : f32''')
+
+
+def packed_token(groups, token='%tokenrow', emit=print):
+    # Where a token's codes and scales go in the layout of wmma_pack: 32-token
+    # tiles of K groups, in slabs of 1024 tokens that start where the plain
+    # rows of those tokens would. Views are per tile.
+    emit(f"""  %pt32 = index.constant 32 : index
+  %pt1024 = index.constant 1024 : index
+  %pt16 = index.constant 16 : index
+  %pt2 = index.constant 2 : index
+  %ptslab = index.div {token}, %pt1024 : index
+  %ptin = index.rem {token}, %pt1024 : index
+  %pttile = index.div %ptin, %pt32 : index
+  %ptlocal = index.rem %ptin, %pt32 : index
+  %ptstrip = index.div %ptlocal, %pt16 : index
+  %ptparity = index.rem %ptlocal, %pt2 : index
+  %ptpair = index.rem %ptlocal, %pt16 : index
+  %ptreg = index.div %ptpair, %pt2 : index
+  %ptcs = index.constant {1024*32768} : offset
+  %ptct = index.constant {groups*1024} : offset
+  %ptds = index.constant {1024*4096} : offset
+  %ptdt = index.constant {groups*128} : offset
+  %ptc0 = index.scale %ptslab, %ptcs : index, offset -> offset
+  %ptc1 = index.scale %pttile, %ptct : index, offset -> offset
+  %ptcodes = index.add %ptc0, %ptc1 : offset
+  %ptd0 = index.scale %ptslab, %ptds : index, offset -> offset
+  %ptd1 = index.scale %pttile, %ptdt : index, offset -> offset
+  %ptscales = index.add %ptd0, %ptd1 : offset""")
+
+
 if __name__ == '__main__':
     embed()
-    router()
+    blocked_bf16('bfmv_router', 512, 3072)
+    blocked_bf16('bfmv_ix_blocked', 2048, 1024)
     pack(24576)
     pack(32768)
     for k, n in Q8:

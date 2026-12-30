@@ -155,14 +155,116 @@ def project_whole(n, heads):
     print('  kernel.return\n}')
 
 
-def project(k, n, heads=1, *, tail=False):
+def quantize_block(j, value, groups, block):
+    # One wave holds one token's 32 columns. Same operations as dense.quantize,
+    # stored in the layout that wmma_pack gives the next projection.
+    print(f"""  %abs{j} = scalar.absf {value} : f32
+  %peak{j} = kernel.subgroup.reduce<maxnumf> %abs{j} : f32
+  %step{j} = scalar.divf %peak{j}, %limit : f32
+  %nz{j} = scalar.cmpf ogt, %step{j}, %z : f32
+  %div{j} = scf.select %nz{j}, %step{j}, %unity : f32
+  %norm{j} = scalar.divf {value}, %div{j} : f32
+  %round{j} = scalar.addf %norm{j}, %bias : f32
+  %bits{j} = scalar.bitcast %round{j} : f32 to i32
+  %code{j} = scalar.trunci %bits{j} : i32 to i8
+  view.store %code{j}, %codesv[%by, {block}, %token{j}, %thread] : i8, view<32x{groups}x32x32xi8>
+  scf.if %first {{
+    view.store %step{j}, %scalesv[%by, {block}, %m{j}, %par{j}, %i{j}] : f32, view<32x{groups}x2x2x8xf32>
+  }}""")
+
+
+def fused_output(kind, n, heads):
+    # Each output wave takes four tokens and all 32 columns of the tile.
+    # gate: value times sigmoid, quantized. split: six blocks a head quantized,
+    # the last two rotated by position. Replaces the F32 round trip through
+    # memory, the gate_/split_ kernels and wmma_pack of the next projection.
+    total = n*heads
+    hs = heads if kind == 'gate' else n//256
+    groups = total//32 if kind == 'gate' else hs*6
+    print(f"""  %codesv = buffer.view %codes[%off] : buffer -> view<32x{groups}x32x32xi8>
+  %scalesv = buffer.view %scales[%off] : buffer -> view<32x{groups}x2x2x8xf32>
+  %limit = scalar.constant 127.0 : f32
+  %unity = scalar.constant 1.0 : f32
+  %bias = scalar.constant 12582912.0 : f32
+  %first = index.cmp eq, %thread, %c0 : index
+  %c4 = index.constant 4 : index
+  %half = index.div %thread, %c16 : index
+  %t0 = index.mul %wave, %c4 : index""")
+    for j in range(4):
+        print(f"""  %j{j} = index.constant {j} : index
+  %rawtoken{j} = index.add %t0, %j{j} : index
+  %token{j} = index.assume %rawtoken{j} [range(%rawtoken{j}, 0, 31)] : index
+  %m{j} = index.div %token{j}, %c16 : index
+  %in{j} = index.rem %token{j}, %c16 : index
+  %i{j} = index.div %in{j}, %c2 : index
+  %par{j} = index.rem %in{j}, %c2 : index
+  %slot{j} = index.madd %m{j}, %c2, %half : index
+  %src{j} = index.madd %par{j}, %c16, %lane0 : index
+  %row{j} = index.madd %by, %c32, %token{j} : index""")
+        for i in range(8):
+            print(f'  %p{j}8_{i} = view.load %lds[%slot{j}, {i}, %i{j}, %src{j}] : view<4x8x8x32xf32> -> f32')
+        for d in (4,2,1):
+            for i in range(d):
+                print(f'  %p{j}{d}_{i} = scalar.addf %p{j}{2*d}_{i}, %p{j}{2*d}_{i+d} : f32')
+    if kind == 'gate':
+        print(f"""  %gv = buffer.view %g[%off] : buffer -> view<1024x32768xf32>
+  %col = index.madd %bx, %c32, %thread : index""")
+        for j in range(4):
+            print(f"""  %logit{j} = view.load %gv[%row{j}, %col] : view<1024x32768xf32> -> f32
+  %neg{j} = scalar.negf %logit{j} : f32
+  %e{j} = scalar.expf<afn> %neg{j} : f32
+  %den{j} = scalar.addf %unity, %e{j} : f32
+  %sig{j} = scalar.divf %unity, %den{j} : f32
+  %res{j} = scalar.mulf %p{j}1_0, %sig{j} : f32""")
+        for j in range(4):
+            quantize_block(j, f'%res{j}', groups, '%bx')
+    else:
+        print(f"""  %hd = index.div %bx, %c8 : index
+  %blk = index.rem %bx, %c8 : index
+  %c6 = index.constant 6 : index
+  %codesblock = index.cmp ult, %blk, %c6 : index
+  scf.if %codesblock {{
+  %dst0 = index.madd %hd, %c6, %blk : index
+  %dst = index.assume %dst0 [range(%dst0, 0, {groups-1})] : index""")
+        for j in range(4):
+            quantize_block(j, f'%p{j}1_0', groups, '%dst')
+        print(f"""  }} else {{
+  %statev = buffer.view %state[%off] : buffer -> view<1024x1616xi32>
+  %ropev = buffer.view %rope[%off] : buffer -> view<1024x32768xf32>
+  %tail = index.sub %blk, %c6 : index
+  %pairbase = index.mul %tail, %c16 : index
+  %half2 = index.div %thread, %c2 : index
+  %pair0 = index.add %pairbase, %half2 : index
+  %pairix = index.assume %pair0 [range(%pair0, 0, 31)] : index
+  %oddcol = index.rem %thread, %c2 : index
+  %isodd = index.cmp ne, %oddcol, %c0 : index
+  %c64 = index.constant 64 : index
+  %rot0 = index.madd %tail, %c32, %thread : index
+  %rot = index.madd %hd, %c64, %rot0 : index
+  %one32 = scalar.constant 1 : i32
+  %wave32 = scalar.constant 32 : i32""")
+        dense.frequency(hs, '%pairix')
+        for j in range(4):
+            print(f"""  %pos{j} = view.load %statev[%row{j}, 0] : view<1024x1616xi32> -> i32
+  %other{j}, %ok{j} = kernel.subgroup.shuffle<xor> %p{j}1_0, %one32, %wave32 : f32, i32, i32
+  %pa{j} = scf.select %isodd, %other{j}, %p{j}1_0 : f32
+  %pb{j} = scf.select %isodd, %p{j}1_0, %other{j} : f32""")
+            dense.turn(f'%pos{j}', f'%pa{j}', f'%pb{j}', f'_{j}')
+            print(f"""  %out{j} = scf.select %isodd, %rb_{j}, %ra_{j} : f32
+  view.store %out{j}, %ropev[%row{j}, %rot] : f32, view<1024x32768xf32>""")
+        print('  }')
+
+
+def project(k, n, heads=1, *, tail=False, fuse=None):
     b = k//32
     shape = f'heads_{k}_{n}_{heads}' if heads>1 else f'qmv_{k}_{n}'
     cols = n//32
     n *= heads
     # The clustered permutation is only bijective on complete groups of
     # four 32-row tiles. Use direct indexing on shorter final groups.
-    start(f'wmma_{"tail_" if tail else ""}{shape}', n//32, 32, 'w x dx y', cluster=not tail and k*n > 32*1024*1024)
+    args = {None: 'w x dx y', 'gate': 'w x dx g codes scales', 'split': 'w x dx state rope codes scales'}[fuse]
+    prefix = f'{fuse}_' if fuse else 'tail_' if tail else ''
+    start(f'wmma_{prefix}{shape}', n//32, 32, args, cluster=not tail and k*n > 32*1024*1024)
     pitch = b if dense.attention_panel(n,b) else b+1
     print(f"""  %sc = index.constant {n*pitch*32} : offset
   %wv = buffer.view %w[%off] : buffer -> view<{n//32}x{pitch}x32x32xi8>
@@ -173,7 +275,6 @@ def project(k, n, heads=1, *, tail=False):
   %head = index.div %bx, %colsperhead : index
   %groups = index.constant {b} : index
   %headbase = index.mul %head, %groups : index
-  %yv = buffer.view %y[%off] : buffer -> view<1024x32768xf32>
   %wave = index.div %tid, %c32 : index
   %thread = index.rem %tid, %c32 : index
   %parity = index.div %thread, %c16 : index
@@ -269,7 +370,12 @@ def project(k, n, heads=1, *, tail=False):
             print(f'  %sum{j} = scalar.addf %half1_{j}, %half3_{j} : f32')
             value = f'%sum{j}'
         print(f'  view.store {value}, %lds[{2*m+c}, %wave, {i}, %thread] : f32, view<4x8x8x32xf32>')
-    print("""  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    print('  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)')
+    if fuse:
+        fused_output(fuse, n//heads, heads)
+        print('  kernel.return\n}')
+        return
+    print("""  %yv = buffer.view %y[%off] : buffer -> view<1024x32768xf32>
   %local = index.div %tid, %c16 : index
   %m0 = index.madd %by, %c32, %local : index
   %m1 = index.add %m0, %c16 : index
@@ -301,3 +407,7 @@ def generate():
     for k,n,h in multi:
         weights(k,n,heads=h)
         project_whole(n,h) if k==192 else project(k,n,h)
+    # The two projections whose outputs are activations of the next one.
+    for h in (32, 64):
+        project(1024, 256*h, fuse='split')
+        project(512, 256, h, fuse='gate')
