@@ -9,6 +9,27 @@ experts and output head, 4-bit routed experts (5-bit on five layers). Other quan
 [DFly2-B6 drafter](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6), trained for Hy4-flash, proposes up to five tokens at
 a time. The model's own DFly2.1 drafter also works, but was slower on prose.
 
+![Hy4.1-flash compared with the first Hy4-flash builds: decode and prompt reading speed, and credits](docs/assets/hy4.1-flash-gains.png)
+
+## Gains over the first Hy4-flash builds
+
+| | Hy4-flash, 25 to 27 December | Hy4.1-flash, 29 December | Change |
+|---|---:|---:|---:|
+| Decode without drafting | 21.6 tok/s | 21.6 tok/s | 0% |
+| Decode with drafting, average of 10 prompts | 32.4 tok/s | **33.8 tok/s** | +4% |
+| Decode with drafting, code prompt | 43.0 tok/s | **47.7 tok/s** | +11% |
+| Decode with drafting, prose prompt | 32.7 tok/s | **33.5 tok/s** | +2% |
+| Reading 1K tokens | 502 tok/s | **637 tok/s** | +27% |
+| Reading 2K tokens | 430 tok/s | **559 tok/s** | +30% |
+| Reading 8K tokens (average of two documents) | 440 tok/s | **683 tok/s** | +55% |
+| Reading 32K tokens | 426 tok/s | **701 tok/s** | +64% |
+| Reading 523K tokens | 446 tok/s | **639 tok/s** | +43% |
+
+- Same prompts, greedy sampling, up to 256 new tokens, two passes; the 523K prompt was read once per build.
+- The prompt-reading gain comes from the engine: on the same build both models read equally fast.
+- The two models write different texts, so the decode rows do not compare equal work. On a larger set of prompts with the
+  same engine, Hy4.1-flash decodes slightly slower than Hy4-flash; see [below](#compared-with-hy4-flash).
+
 ## Measured speed
 
 Ryzen AI Max+ 395, 128 GB, Fedora, one request at a time, 2026-12-29.
@@ -53,8 +74,6 @@ equal work. Prompt reading takes the same time.
 
 This engine ran Hy4-flash until 2026-12-28. The kernel measurements below were made with it and the DFly2-B6 drafter.
 The two models have the same tensor layout and use the same prompt-reading kernels.
-
-![Hy4-flash Maya-L on Strix Halo](docs/assets/hy4-1-loom-release.png)
 
 ### First release (2026-12-25)
 
@@ -302,12 +321,13 @@ make -C native -j3         # LOOM_COMPILE=/path/to/loom-compile if it is elsewhe
 
 ## Credits
 
-- **[Tencent Hy team](https://huggingface.co/tencent/Hy4.1-flash)**: the Hy4.1-flash model and its DFly2.1 drafter, which the engine can also load.
-- **[Peasant Smith](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF) and [Project Maya](https://github.com/mw00/project-maya)**:
-  the Maya-L weights and the HTTP server.
-- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)**: the DFly2-B6 drafter.
-- **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**: the GGUF format and quantization types.
-- **[AMD ROCm / Loom](https://github.com/ROCm/hrx-system)**: the compiler and GPU runtime.
+- **[Tencent Hy team](https://huggingface.co/tencent/Hy4.1-flash)**: the Hy4.1-flash and Hy4-flash models, and the DFly2.1 drafter, which the engine can also load.
+- **[Peasant Smith](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**: the Maya-L weights.
+- **[Project Maya](https://github.com/mw00/project-maya)** by Peasant Smith and contributors, with Niko1221 and the Strata contributors:
+  the HTTP server and pack tools, and the reference engine we checked our output against. Several kernels follow its order of arithmetic.
+- **[AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6)** (Tencent): the DFly2-B6 drafter used by default.
+- **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**: the GGUF format and the quantization types.
+- **[AMD ROCm / Loom](https://github.com/ROCm/hrx-system)**: the GPU runtime and the kernel compiler.
 
 Our code is under the [MIT License](LICENSE). The weights are not in this repository and keep their own licenses, including
 the [Tencent Hy License](licenses/Tencent-Hy-License-1.0.txt); see [NOTICE](NOTICE). This is an independent project, not
